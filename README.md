@@ -45,6 +45,19 @@ retrying at login until your audio devices appear. Only one copy can run at a ti
 
 Settings: `%APPDATA%\QuietMic\settings.json`.
 
+## Troubleshooting: voice sounds robotic / choppy
+
+1. Look at **glitches** in the status line while you talk. If it keeps rising, the audio is
+   breaking up: close heavy apps, and set your mic and CABLE Input/Output to **48000 Hz** in
+   Windows Sound settings (Properties → Advanced).
+2. Turn off the other app's own noise suppression (Discord: Noise Suppression = None; Telegram:
+   disable its noise suppression if your version has it). Two suppressors in a row sound robotic.
+3. Still metallic? Lower **strength** to 50–60 dB.
+
+Since this version, QuietMic never cuts or inserts audio to stay in sync with the cable; it
+nudges the playback rate by at most 0.3 % instead (clock drift compensation), and the voice gate
+has hysteresis so soft syllables are not chopped.
+
 ## How keyboard mode works
 
 Measured in CI on real speech with synthetic key clicks (see `src/eval.rs`):
