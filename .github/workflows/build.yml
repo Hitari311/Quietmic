@@ -31,7 +31,7 @@ jobs:
           echo "typing pack contents:"; find . -type f | head -40
           T=$(find . -type f -iname '*typ*.wav' -printf '%s %p\n' 2>/dev/null | sort -nr | head -1 | cut -d' ' -f2-)
           [ -z "$T" ] && T=$(find . -type f -iname '*.wav' -printf '%s %p\n' 2>/dev/null | sort -nr | head -1 | cut -d' ' -f2-)
-          H=$(find "$PWD/Human Typing" -type f -iname '*.wav' 2>/dev/null | sort | tr '\n' ';')
+          H=$(find "$PWD/Human Typing" -type f -iname '*.wav' 2>/dev/null | sort | while IFS= read -r f; do cygpath -w "$f"; done | tr '\n' ';')
           cd ..
           if [ -n "$T" ]; then export QUIETMIC_EVAL_TYPING="$PWD/typing/${T#./}"; echo "using typing file: $QUIETMIC_EVAL_TYPING"; fi
           if [ -n "$H" ]; then export QUIETMIC_EVAL_TYPING_HUMAN="$H"; echo "human typing files: $H"; fi
