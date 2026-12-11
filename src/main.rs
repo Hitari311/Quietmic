@@ -172,6 +172,12 @@ impl App {
 
     fn start(&mut self) {
         self.engine = None;
+        if self.s.output.is_none() {
+            // Never fall back to the default speakers: you'd hear yourself (and maybe feedback).
+            self.error = Some("Pick where to send your cleaned voice first (\"CABLE Input\").".into());
+            self.retry_at = None;
+            return;
+        }
         let monitor = if self.s.monitor {
             Some(self.s.monitor_device.clone().unwrap_or_default())
         } else {
