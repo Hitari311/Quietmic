@@ -6,6 +6,8 @@ mod engine;
 mod eval;
 mod platform;
 mod resample;
+#[cfg(windows)]
+mod tray;
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -42,6 +44,8 @@ struct Settings {
     monitor_device: Option<String>,
     autostart: bool,
     run_at_login: bool,
+    /// Closing the window keeps QuietMic running in the tray.
+    close_to_tray: bool,
 }
 
 impl Default for Settings {
@@ -62,6 +66,7 @@ impl Default for Settings {
             monitor_device: None,
             autostart: true,
             run_at_login: false,
+            close_to_tray: true,
         }
     }
 }
@@ -128,10 +133,12 @@ struct App {
     player: Option<cpal::Stream>,
     clip_seen: u64,
     clip_warn_until: Option<Instant>,
+    #[cfg(windows)]
+    tray: Option<tray::Tray>,
 }
 
 impl App {
-    fn new(start_minimized: bool, lock: Option<platform::InstanceLock>) -> Self {
+    fn new(ctx: &egui::Context, start_minimized: bool, lock: Option<platform::InstanceLock>) -> Self {
         let s = load_settings();
         let mut app = Self {
             want_running: s.autostart && s.output.is_some(),
@@ -151,8 +158,16 @@ impl App {
             player: None,
             clip_seen: 0,
             clip_warn_until: None,
+            #[cfg(windows)]
+            tray: None,
         };
         app.push_settings();
+        #[cfg(windows)]
+        {
+            app.tray = tray::Tray::new(ctx.clone(), app.shared.clone());
+        }
+        #[cfg(not(windows))]
+        let _ = ctx;
         if app.want_running {
             app.start();
         }
@@ -314,11 +329,31 @@ impl eframe::App for App {
         if self.first_frame {
             self.first_frame = false;
             if self.start_minimized {
+                #[cfg(windows)]
+                if self.tray.is_some() {
+                    tray::hide_window();
+                } else {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+                #[cfg(not(windows))]
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
         }
         ctx.request_repaint_after(Duration::from_millis(50));
         self.supervise();
+
+        // Noise suppression may have been toggled from the tray menu.
+        let shared_on = self.shared.enabled.load(Ordering::Relaxed);
+        if shared_on != self.s.enabled {
+            self.s.enabled = shared_on;
+            save_settings(&self.s);
+        }
+        // Closing the window hides it to the tray; the mic keeps working in Discord/Telegram.
+        #[cfg(windows)]
+        if self.s.close_to_tray && self.tray.is_some() && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            tray::hide_window();
+        }
 
         let clipped = self.shared.clipped_frames.load(Ordering::Relaxed);
         if clipped > self.clip_seen {
@@ -512,6 +547,10 @@ impl eframe::App for App {
 
                 ui.collapsing("Startup & reset", |ui| {
                     changed |= ui.checkbox(&mut self.s.autostart, "Turn on automatically when QuietMic opens").changed();
+                    changed |= ui
+                        .checkbox(&mut self.s.close_to_tray, "Closing the window keeps QuietMic running in the tray")
+                        .on_hover_text("Right-click the tray icon to show the window, toggle noise suppression, or quit.")
+                        .changed();
                     if ui
                         .button("↺ Reset to recommended settings")
                         .on_hover_text("Restores the tested defaults. Your microphone / cable / headphone choices are kept.")
@@ -531,7 +570,7 @@ impl eframe::App for App {
                         changed = true;
                         restart = true;
                     }
-                    if ui.checkbox(&mut self.s.run_at_login, "Open QuietMic when Windows starts (minimized)").changed() {
+                    if ui.checkbox(&mut self.s.run_at_login, "Open QuietMic when Windows starts (in the tray)").changed() {
                         changed = true;
                         login_changed = true;
                     }
@@ -606,6 +645,10 @@ impl eframe::App for App {
         if changed || restart {
             self.push_settings();
             save_settings(&self.s);
+            #[cfg(windows)]
+            if let Some(t) = &self.tray {
+                t.set_enabled(self.s.enabled);
+            }
         }
         if restart && self.want_running {
             self.start();
@@ -629,6 +672,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "QuietMic",
         options,
-        Box::new(move |_cc| Box::new(App::new(minimized, Some(lock)))),
+        Box::new(move |cc| Box::new(App::new(&cc.egui_ctx, minimized, Some(lock)))),
     )
 }
