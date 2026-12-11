@@ -103,63 +103,217 @@ impl HighPass {
         }
     }
     /// Mean energy of the high-passed frame.
+    #[inline]
+    pub(crate) fn tick(&mut self, x: f32) -> f32 {
+        let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2 - self.a1 * self.y1 - self.a2 * self.y2;
+        self.x2 = self.x1;
+        self.x1 = x;
+        self.y2 = self.y1;
+        self.y1 = y;
+        y
+    }
     pub(crate) fn energy(&mut self, buf: &[f32]) -> f32 {
         let mut e = 0.0;
         for &x in buf {
-            let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2 - self.a1 * self.y1 - self.a2 * self.y2;
-            self.x2 = self.x1;
-            self.x1 = x;
-            self.y2 = self.y1;
-            self.y1 = y;
+            let y = self.tick(x);
             e += y * y;
         }
         e / buf.len().max(1) as f32
     }
 }
 
-struct FrameInfo {
-    hf: f32,
-    lsnr: f32,
+/// Linear-phase FIR low-pass (windowed sinc). Its delay is exactly `FIR_DELAY` samples at every
+/// frequency, so mixing it with the equally delayed original never causes phase smearing.
+struct FirLowPass {
+    taps: Vec<f32>,
+    hist: Vec<f32>,
+    idx: usize,
 }
 
-/// "Keyboard mode": a look-ahead voice gate + click ducker.
+pub const FIR_DELAY: usize = 47;
+
+impl FirLowPass {
+    fn new(fc: f32, sr: f32) -> Self {
+        let n = 2 * FIR_DELAY + 1;
+        let mut taps: Vec<f32> = (0..n)
+            .map(|i| {
+                let m = i as f32 - FIR_DELAY as f32;
+                let x = 2.0 * fc / sr;
+                let sinc = if m == 0.0 { x } else { (std::f32::consts::PI * x * m).sin() / (std::f32::consts::PI * m) };
+                let w = 0.42 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (n - 1) as f32).cos()
+                    + 0.08 * (4.0 * std::f32::consts::PI * i as f32 / (n - 1) as f32).cos();
+                sinc * w
+            })
+            .collect();
+        let sum: f32 = taps.iter().sum();
+        for t in taps.iter_mut() {
+            *t /= sum;
+        }
+        Self { taps, hist: vec![0.0; n], idx: 0 }
+    }
+
+    /// Pushes a sample; returns (input delayed by FIR_DELAY, low-passed) — the low-pass is only
+    /// computed when `need_lp` (saves CPU when no click is near).
+    #[inline]
+    fn tick(&mut self, x: f32, need_lp: bool) -> (f32, f32) {
+        let n = self.hist.len();
+        self.hist[self.idx] = x;
+        self.idx = (self.idx + 1) % n;
+        // oldest sample is at self.idx; delayed-by-FIR_DELAY sample is the middle one
+        let delayed = self.hist[(self.idx + FIR_DELAY) % n];
+        if !need_lp {
+            return (delayed, delayed);
+        }
+        let mut acc = 0.0;
+        for (k, &t) in self.taps.iter().enumerate() {
+            acc += t * self.hist[(self.idx + k) % n];
+        }
+        (delayed, acc)
+    }
+}
+
+/// Finds key/mouse clicks in the *raw* mic signal at 1 ms resolution.
+/// A click = high-band energy of a 1 ms block jumps far above the recent median AND falls back
+/// within 10 ms (so sustained sibilants like "sss" are not clicks).
+struct ClickDetector {
+    hp: HighPass,
+    block: usize,
+    hist: VecDeque<f32>,
+    scratch: Vec<f32>,
+    baseline: f32,
+    pending: Option<(i64, f32, u32)>,
+    pos: i64,
+    last_click: i64,
+}
+
+const BLOCK: usize = 48; // 1 ms at 48 kHz
+const HIST_BLOCKS: usize = 200; // 200 ms of context for the median
+const CONFIRM_BLOCKS: u32 = 10; // must decay within 10 ms
+
+impl ClickDetector {
+    fn new(sr: f32) -> Self {
+        Self {
+            hp: HighPass::new(4000.0, sr),
+            block: BLOCK,
+            hist: VecDeque::with_capacity(HIST_BLOCKS + 1),
+            scratch: Vec::with_capacity(HIST_BLOCKS),
+            baseline: 0.0,
+            pending: None,
+            pos: 0,
+            last_click: i64::MIN / 2,
+        }
+    }
+
+    /// Feeds raw input; pushes confirmed click positions (raw sample index) into `out`.
+    fn feed(&mut self, raw: &[f32], ratio: f32, out: &mut VecDeque<i64>) {
+        // Median of the recent past, refreshed once per call (every 10 ms).
+        if self.hist.len() >= 20 {
+            self.scratch.clear();
+            self.scratch.extend(self.hist.iter().copied());
+            let mid = self.scratch.len() / 2;
+            self.scratch.select_nth_unstable_by(mid, |a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            self.baseline = self.scratch[mid];
+        }
+        for blk in raw.chunks(self.block) {
+            let e = self.hp.energy(blk);
+            let at = self.pos;
+            self.pos += blk.len() as i64;
+            if let Some((p, peak, seen)) = self.pending {
+                if e < peak * 0.15 {
+                    if p - self.last_click > 480 {
+                        out.push_back(p);
+                    }
+                    self.last_click = p;
+                    self.pending = None;
+                } else if seen >= CONFIRM_BLOCKS {
+                    self.pending = None; // sustained: a consonant, not a click
+                } else {
+                    self.pending = Some((p, peak.max(e), seen + 1));
+                }
+            } else if self.hist.len() >= 20 && e > 1e-9 && e > self.baseline.max(1e-10) * ratio {
+                self.pending = Some((at, e, 0));
+            }
+            self.hist.push_back(e);
+            if self.hist.len() > HIST_BLOCKS {
+                self.hist.pop_front();
+            }
+        }
+    }
+}
+
+/// "Keyboard mode": a look-ahead voice gate + click remover.
 ///
 /// * Delays audio by `LOOKAHEAD` frames (30 ms) so decisions can use the future.
 /// * The gate only opens for *sustained* speech (≥ 3 consecutive speech frames). A key or mouse
-///   click is 2–10 ms long, so it can never open the gate on its own — but because we look
-///   ahead, the start of real words is not cut off.
-/// * While you talk, short broadband bursts (energy above 3 kHz jumps ≥ 9 dB over its recent
-///   level and falls back within 20 ms) are ducked by `duck_db`.
+///   click is 2–10 ms long, so it can never open the gate on its own; because we look ahead,
+///   the start of real words is not cut off.
+/// * Clicks found in the raw mic (see `ClickDetector`) have the band above ~2 kHz of the cleaned
+///   output turned down by `duck_db` for ~20 ms around them. The voice "body" is untouched.
 pub struct ClickGuard {
     hop: usize,
     audio: VecDeque<Vec<f32>>,
-    info: VecDeque<FrameInfo>,
-    hpf: HighPass,
-    hf_base: f32,
+    lsnrs: VecDeque<f32>,
+    det: ClickDetector,
+    clicks: VecDeque<i64>,
+    /// Samples between a sound entering the model and leaving it (DeepFilterNet3: 30 ms).
+    model_delay: i64,
+    /// Index (in the model-output stream) of the first sample of the frame we emit next.
+    out_pos: i64,
+    split: FirLowPass,
     gate_gain: f32,
-    duck_gain: f32,
     hold: u32,
     hold_frames: u32,
     spare: Vec<f32>,
+    pub clicks_removed: u64,
 }
 
 pub const LOOKAHEAD: usize = 3;
+/// Total delay keyboard mode adds, in samples (look-ahead + linear-phase filter).
+pub fn keyboard_delay(hop: usize) -> usize {
+    LOOKAHEAD * hop + FIR_DELAY
+}
 const MIN_RUN: usize = 3;
+/// Model delay of DeepFilterNet3 in the real-time runtime, measured in CI.
+pub const DF_DELAY: usize = 1440;
+const PRE: i64 = 240; // duck from 5 ms before the click...
+const POST: i64 = 720; // ...to 15 ms after (the model smears clicks over its 20 ms window)
+const RAMP: i64 = 96;
+/// Sensitivity: block energy must exceed this × recent median.
+pub const DEFAULT_CLICK_RATIO: f32 = 12.0;
+
+/// UI sensitivity 0..=1 → detection ratio 40× (only loud clicks) … 4× (very sensitive).
+/// 0.5 gives the default.
+pub fn ratio_from_sensitivity(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    // log-interpolate 40 → 12 → 4
+    if x < 0.5 {
+        40f32 * (12f32 / 40.0).powf(x / 0.5)
+    } else {
+        12f32 * (4f32 / 12.0).powf((x - 0.5) / 0.5)
+    }
+}
 
 impl ClickGuard {
     pub fn new(hop: usize, sr: f32) -> Self {
+        Self::with_delay(hop, sr, DF_DELAY)
+    }
+
+    pub fn with_delay(hop: usize, sr: f32, model_delay: usize) -> Self {
         let frame_secs = hop as f32 / sr;
         let mut g = Self {
             hop,
             audio: VecDeque::with_capacity(LOOKAHEAD + 2),
-            info: VecDeque::with_capacity(LOOKAHEAD + 2),
-            hpf: HighPass::new(3000.0, sr),
-            hf_base: 1e-7,
+            lsnrs: VecDeque::with_capacity(LOOKAHEAD + 2),
+            det: ClickDetector::new(sr),
+            clicks: VecDeque::new(),
+            model_delay: model_delay as i64,
+            out_pos: 0,
+            split: FirLowPass::new(2000.0, sr),
             gate_gain: 0.0,
-            duck_gain: 1.0,
             hold: 0,
             hold_frames: (0.25 / frame_secs).round() as u32,
             spare: vec![0.0; hop],
+            clicks_removed: 0,
         };
         g.reset();
         g
@@ -167,76 +321,104 @@ impl ClickGuard {
 
     pub fn reset(&mut self) {
         self.audio.clear();
-        self.info.clear();
+        self.lsnrs.clear();
         for _ in 0..LOOKAHEAD {
             self.audio.push_back(vec![0.0; self.hop]);
-            self.info.push_back(FrameInfo { hf: 0.0, lsnr: -15.0 });
+            self.lsnrs.push_back(-15.0);
         }
+        self.out_pos = -((LOOKAHEAD * self.hop) as i64);
+        self.det.pos = 0;
+        self.det.pending = None;
+        self.clicks.clear();
         self.gate_gain = 0.0;
-        self.duck_gain = 1.0;
         self.hold = 0;
     }
 
-    fn is_click(&self, i: usize) -> bool {
-        let e = self.info[i].hf;
-        if e < 1e-7 || e < self.hf_base * 8.0 {
-            return false;
+    /// Processes one hop. `buf` holds the model output and is replaced by the frame from
+    /// `LOOKAHEAD` hops ago. `raw` is the matching mic input (before the model).
+    pub fn process(
+        &mut self,
+        buf: &mut [f32],
+        raw: &[f32],
+        lsnr: f32,
+        thresh_db: f32,
+        duck_db: f32,
+        click_ratio: f32,
+    ) -> bool {
+        // 1) click detection on the raw mic; positions mapped into model-output time.
+        let before = self.clicks.len();
+        self.det.feed(raw, click_ratio, &mut self.clicks);
+        for c in self.clicks.iter_mut().skip(before) {
+            *c += self.model_delay;
         }
-        // Must fall back quickly: clicks are short, sibilants ("s", "sh") are long.
-        let next = self.info.get(i + 1).map(|f| f.hf).unwrap_or(e);
-        let next2 = self.info.get(i + 2).map(|f| f.hf).unwrap_or(e);
-        next < e * 0.3 || next2 < e * 0.3
-    }
 
-    /// Processes one hop in place; the output is the frame from `LOOKAHEAD` hops ago.
-    /// Returns whether the gate is open. `use_gate` false = only duck clicks.
-    pub fn process(&mut self, buf: &mut [f32], lsnr: f32, thresh_db: f32, duck_db: f32, use_gate: bool) -> bool {
-        let hf = self.hpf.energy(buf);
+        // 2) queue the model output (look-ahead)
         let mut incoming = std::mem::take(&mut self.spare);
         incoming.clear();
         incoming.extend_from_slice(buf);
         self.audio.push_back(incoming);
-        self.info.push_back(FrameInfo { hf, lsnr });
+        self.lsnrs.push_back(lsnr);
 
-        // --- gate decision for frame 0 using frames 0..=LOOKAHEAD
-        let speechy: Vec<bool> = self.info.iter().map(|f| f.lsnr > thresh_db).collect();
-        let sustained = (0..=speechy.len().saturating_sub(MIN_RUN))
-            .any(|j| speechy[j..j + MIN_RUN].iter().all(|&b| b));
+        // 3) gate decision for the oldest frame using all look-ahead frames
+        let speechy: Vec<bool> = self.lsnrs.iter().map(|&l| l > thresh_db).collect();
+        let sustained = (0..=speechy.len().saturating_sub(MIN_RUN)).any(|j| speechy[j..j + MIN_RUN].iter().all(|&b| b));
         if sustained {
             self.hold = self.hold_frames;
         } else {
             self.hold = self.hold.saturating_sub(1);
         }
-        let gate_target = if !use_gate || self.hold > 0 { 1.0 } else { 0.0 };
-
-        // --- click ducking for frame 0
-        let click = self.is_click(0);
-        if !click {
-            let e = self.info[0].hf;
-            self.hf_base = (self.hf_base * 0.9 + e * 0.1).max(1e-7);
-        }
-        let duck_target = if click { 10f32.powf(-duck_db.max(0.0) / 20.0) } else { 1.0 };
-
-        // Gains: open/duck fast (we have look-ahead, so no onset is lost), close gently.
+        let gate_target = if self.hold > 0 { 1.0 } else { 0.0 };
         let g_from = self.gate_gain;
         let g_to = if gate_target > g_from { 1.0 } else { g_from + (gate_target - g_from) * 0.2 };
         let g_to = if g_to < 1e-3 { 0.0 } else { g_to };
-        let d_from = self.duck_gain;
-        let d_to = duck_target;
 
+        // 4) emit the oldest frame with gate + click-band ducking
         let mut out = self.audio.pop_front().unwrap_or_else(|| vec![0.0; self.hop]);
-        self.info.pop_front();
+        self.lsnrs.pop_front();
+        let start = self.out_pos;
         let n = out.len();
-        let fast = (n / 5).max(1); // ~2 ms ramp
-        for (i, s) in out.iter_mut().enumerate() {
-            let t_fast = (i as f32 / fast as f32).min(1.0);
-            let t_slow = i as f32 / n as f32;
-            let g = if g_to >= g_from { g_from + (g_to - g_from) * t_fast } else { g_from + (g_to - g_from) * t_slow };
-            let d = d_from + (d_to - d_from) * t_fast;
-            *s *= g * d;
+        let fast = (n / 5).max(1); // ~2 ms
+        let floor = 10f32.powf(-duck_db.max(0.0) / 20.0);
+        while let Some(&c) = self.clicks.front() {
+            if c + POST + RAMP + (FIR_DELAY as i64) < start {
+                self.clicks.pop_front();
+                self.clicks_removed += 1;
+            } else {
+                break;
+            }
         }
+        for (i, s) in out.iter_mut().enumerate() {
+            // `dry` below is delayed by FIR_DELAY, so evaluate the window at that time.
+            let t = start + i as i64 - FIR_DELAY as i64;
+            // Click window weight (0..1), max over nearby clicks.
+            let mut w = 0f32;
+            for &c in self.clicks.iter() {
+                if c - PRE - RAMP > t {
+                    break;
+                }
+                let d = t - c;
+                let wi = if d < -PRE {
+                    1.0 - (-PRE - d) as f32 / RAMP as f32
+                } else if d <= POST {
+                    1.0
+                } else {
+                    1.0 - (d - POST) as f32 / RAMP as f32
+                };
+                w = w.max(wi.clamp(0.0, 1.0));
+            }
+            // Cross-fade to a linear-phase low-passed copy: removes the click band, keeps the voice body.
+            let k = (1.0 - floor) * w;
+            let (dry, low) = self.split.tick(*s, k > 0.0);
+            let y = dry + (low - dry) * k;
+            let tg = if g_to >= g_from {
+                g_from + (g_to - g_from) * (i as f32 / fast as f32).min(1.0)
+            } else {
+                g_from + (g_to - g_from) * (i as f32 / n as f32)
+            };
+            *s = y * tg;
+        }
+        self.out_pos += n as i64;
         self.gate_gain = g_to;
-        self.duck_gain = d_to;
         buf.copy_from_slice(&out);
         self.spare = out;
         gate_target > 0.5
@@ -341,7 +523,7 @@ mod tests {
 
     #[test]
     fn typing_alone_never_opens_gate() {
-        let mut g = ClickGuard::new(HOP, 48_000.0);
+        let mut g = ClickGuard::with_delay(HOP, 48_000.0, 0);
         let mut rng = Lcg(1);
         let mut total = 0.0;
         for f in 0..300 {
@@ -352,7 +534,8 @@ mod tests {
             }
             // The model often reports a high SNR on a click frame itself.
             let lsnr = if is_click_frame { 12.0 } else { -12.0 };
-            g.process(&mut b, lsnr, -5.0, 12.0, true);
+            let raw = b.clone();
+            g.process(&mut b, &raw, lsnr, -5.0, 12.0, DEFAULT_CLICK_RATIO);
             total += energy(&b);
         }
         assert!(total < 1e-6, "clicks leaked: {total}");
@@ -360,7 +543,7 @@ mod tests {
 
     #[test]
     fn speech_onset_is_not_cut() {
-        let mut g = ClickGuard::new(HOP, 48_000.0);
+        let mut g = ClickGuard::with_delay(HOP, 48_000.0, 0);
         let mut ins = Vec::new();
         let mut outs = Vec::new();
         for f in 0..60 {
@@ -370,11 +553,12 @@ mod tests {
                 voice(f * HOP, &mut b);
             }
             ins.extend_from_slice(&b);
-            g.process(&mut b, if speaking { 15.0 } else { -12.0 }, -5.0, 12.0, true);
+            let raw = b.clone();
+            g.process(&mut b, &raw, if speaking { 15.0 } else { -12.0 }, -5.0, 12.0, DEFAULT_CLICK_RATIO);
             outs.extend_from_slice(&b);
         }
         // Output is delayed by LOOKAHEAD hops; compare aligned.
-        let d = LOOKAHEAD * HOP;
+        let d = keyboard_delay(HOP);
         let speech_in = &ins[20 * HOP..50 * HOP];
         let speech_out = &outs[20 * HOP + d..50 * HOP + d];
         let kept = energy(speech_out) / energy(speech_in);
@@ -386,42 +570,42 @@ mod tests {
     }
 
     #[test]
-    fn clicks_during_speech_are_ducked_but_voice_kept() {
-        let mut g = ClickGuard::new(HOP, 48_000.0);
+    fn clicks_during_speech_are_removed_but_voice_kept() {
+        let mut g = ClickGuard::with_delay(HOP, 48_000.0, 0);
         let mut rng = Lcg(7);
-        let (mut ins, mut outs, mut clean) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut outs, mut clean, mut clickbuf) = (Vec::new(), Vec::new(), Vec::new());
         let mut click_frames = Vec::new();
         for f in 0..120 {
             let mut v = vec![0f32; HOP];
             voice(f * HOP, &mut v);
             clean.extend_from_slice(&v);
             let mut b = v.clone();
+            let mut c = vec![0f32; HOP];
             if f > 20 && f < 110 && f % 9 == 0 {
-                add_click(&mut rng, &mut b, 200);
+                add_click(&mut rng, &mut c, 200);
                 click_frames.push(f);
             }
-            ins.extend_from_slice(&b);
-            g.process(&mut b, 15.0, -5.0, 12.0, true);
+            for (x, y) in b.iter_mut().zip(&c) {
+                *x += y;
+            }
+            clickbuf.extend_from_slice(&c);
+            let raw = b.clone();
+            g.process(&mut b, &raw, 15.0, -5.0, 12.0, DEFAULT_CLICK_RATIO);
             outs.extend_from_slice(&b);
         }
-        let d = LOOKAHEAD * HOP;
-        let (mut click_in, mut click_out) = (0.0, 0.0);
+        let d = keyboard_delay(HOP);
+        let (mut resid, mut ce) = (0f32, 0f32);
         for &f in &click_frames {
-            let r = f * HOP..(f + 1) * HOP;
-            let c = &clean[r.clone()];
-            let i = &ins[r.clone()];
+            let r = f * HOP..(f + 2) * HOP;
             let o = &outs[r.start + d..r.end + d];
-            // Click residual = what differs from the clean voice.
-            click_in += i.iter().zip(c).map(|(a, b)| (a - b) * (a - b)).sum::<f32>();
-            // In ducked frames, the voice is also scaled; measure total frame energy vs input.
-            click_out += energy(o).min(energy(i));
-            let _ = c;
+            let c = &clean[r.clone()];
+            resid += o.iter().zip(c).map(|(a, b)| (a - b) * (a - b)).sum::<f32>();
+            ce += energy(&clickbuf[r]);
         }
-        let in_total: f32 = click_frames.iter().map(|&f| energy(&ins[f * HOP..(f + 1) * HOP])).sum();
-        assert!(click_in > 0.0);
-        assert!(click_out / in_total < 0.3, "click frames reduced only to {}", click_out / in_total);
-        // Frames without clicks are untouched.
-        for f in [40usize, 60, 80] {
+        println!("click residual: {:.1} dB", 10.0 * (resid / ce).log10());
+        assert!(resid / ce < 0.25, "click residual {:.3} of original", resid / ce);
+        // Far from clicks the voice is bit-exact.
+        for f in [40usize, 60, 70] {
             let o = &outs[f * HOP + d..(f + 1) * HOP + d];
             let c = &clean[f * HOP..(f + 1) * HOP];
             let diff: f32 = o.iter().zip(c).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
@@ -432,7 +616,7 @@ mod tests {
     #[test]
     fn sustained_sibilant_is_not_ducked() {
         // A long "sss" (broadband noise lasting 150 ms) is speech, not a click.
-        let mut g = ClickGuard::new(HOP, 48_000.0);
+        let mut g = ClickGuard::with_delay(HOP, 48_000.0, 0);
         let mut rng = Lcg(3);
         let mut ins = Vec::new();
         let mut outs = Vec::new();
@@ -445,10 +629,11 @@ mod tests {
                 }
             }
             ins.extend_from_slice(&b);
-            g.process(&mut b, 15.0, -5.0, 12.0, true);
+            let raw = b.clone();
+            g.process(&mut b, &raw, 15.0, -5.0, 12.0, DEFAULT_CLICK_RATIO);
             outs.extend_from_slice(&b);
         }
-        let d = LOOKAHEAD * HOP;
+        let d = keyboard_delay(HOP);
         let i_e = energy(&ins[31 * HOP..44 * HOP]);
         let o_e = energy(&outs[31 * HOP + d..44 * HOP + d]);
         assert!(o_e / i_e > 0.95, "sibilant ducked: {}", o_e / i_e);

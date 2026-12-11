@@ -65,7 +65,8 @@ fn make_clicks(len: usize, amp: f32) -> (Vec<f32>, Vec<usize>) {
 }
 
 /// Runs the real-time pipeline exactly like the app does (10 ms hops).
-fn run(input: &[f32], keyboard: bool, duck_db: f32) -> (Vec<f32>, Vec<f32>, f32) {
+/// Returns output, per-frame lsnr, real-time factor.
+fn run(input: &[f32], keyboard: Option<(f32, f32)>) -> (Vec<f32>, Vec<f32>, f32) {
     let rp = RuntimeParams::default_with_ch(1).with_atten_lim(100.0);
     let mut df = DfTract::new(DfParams::default(), &rp).unwrap();
     let hop = df.hop_size;
@@ -81,8 +82,8 @@ fn run(input: &[f32], keyboard: bool, duck_db: f32) -> (Vec<f32>, Vec<f32>, f32)
                 ArrayViewMut2::from_shape((1, hop), &mut enh[..]).unwrap(),
             )
             .unwrap();
-        if keyboard {
-            guard.process(&mut enh, lsnr, -5.0, duck_db, true);
+        if let Some((duck, ratio)) = keyboard {
+            guard.process(&mut enh, frame, lsnr, -5.0, duck, ratio);
         }
         lsnrs.push(lsnr);
         out.extend_from_slice(&enh);
@@ -99,6 +100,30 @@ fn db(x: f64) -> f64 {
     10.0 * x.max(1e-20).log10()
 }
 
+fn resid(a: &[f32], b: &[f32]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| ((x - y) as f64).powi(2)).sum()
+}
+
+/// Click leftovers (dB re. the clicks themselves), split into during-speech / in-pauses.
+fn click_levels(out: &[f32], reference: &[f32], clicks: &[f32], pos: &[usize], delay: usize, is_speech: &dyn Fn(usize) -> bool) -> (f64, f64) {
+    let len = out.len();
+    let (mut rs, mut cs, mut rp, mut cp) = (0f64, 0f64, 0f64, 0f64);
+    for &p in pos {
+        let a = (p + delay).saturating_sub(240).min(len);
+        let b = (p + delay + 960).min(len);
+        let re = resid(&out[a..b], &reference[a..b]);
+        let ce = energy(&clicks[p..(p + 480).min(clicks.len())]);
+        if is_speech(p) {
+            rs += re;
+            cs += ce;
+        } else {
+            rp += re;
+            cp += ce;
+        }
+    }
+    (db(rs / cs.max(1e-20)), db(rp / cp.max(1e-20)))
+}
+
 #[test]
 #[ignore]
 fn eval_keyboard_clicks_on_real_speech() {
@@ -112,140 +137,36 @@ fn eval_keyboard_clicks_on_real_speech() {
     let noisy: Vec<f32> = speech.iter().zip(&clicks).map(|(a, b)| a + b).collect();
 
     println!("\n=== QuietMic evaluation: {} s of real speech, {} clicks ===", len / SR, pos.len());
-
-    let (ref_df, lsnr_ref, rtf) = run(speech, false, 0.0);
-    let (out_df, _, _) = run(&noisy, false, 0.0);
+    let (ref_df, lsnr_ref, rtf) = run(speech, None);
+    let (out_df, _, _) = run(&noisy, None);
     println!("DeepFilterNet real-time factor: {:.3} ({:.1}% of one core)", rtf, rtf * 100.0);
-
-    // The click's leftover = output with clicks − output without clicks (same pipeline).
-    let resid = |a: &[f32], b: &[f32]| -> f64 { a.iter().zip(b).map(|(x, y)| ((x - y) as f64).powi(2)).sum() };
-    let click_e = energy(&clicks);
-    let df_resid = resid(&out_df, &ref_df);
-    println!("{:<34} {:>10}", "configuration", "click level");
-    println!("{:<34} {:>9.1} dB", "no processing", 0.0);
-    println!("{:<34} {:>9.1} dB", "DeepFilterNet only", db(df_resid / click_e));
-
-    // Split clicks into "during speech" / "in pauses" using the model's SNR on clean speech.
-    let speech_frame = |p: usize| lsnr_ref.get(p / hop).map(|&l| l > 0.0).unwrap_or(false);
-    let in_speech = pos.iter().filter(|&&p| speech_frame(p)).count();
+    let is_speech = |p: usize| lsnr_ref.get(p / hop).map(|&l| l > 0.0).unwrap_or(false);
+    let in_speech = pos.iter().filter(|&&p| is_speech(p)).count();
     println!("clicks during speech: {in_speech}, in pauses: {}", pos.len() - in_speech);
+    println!("{:<40} {:>14} {:>12} {:>12}", "configuration", "during speech", "in pauses", "speech kept");
+    let (s, p) = click_levels(&out_df, &ref_df, &clicks, &pos, crate::dsp::DF_DELAY, &is_speech);
+    println!("{:<40} {:>11.1} dB {:>9.1} dB {:>11}", "DeepFilterNet only", s, p, "100%");
 
     let ref_energy = energy(&ref_df);
-    for duck in [0.0f32, 12.0, 18.0] {
-        let (ref_kb, _, _) = run(speech, true, duck);
-        let (out_kb, _, _) = run(&noisy, true, duck);
-        // Keyboard mode is delayed by LOOKAHEAD hops relative to DF-only.
-        let d = crate::dsp::LOOKAHEAD * hop;
-        let r = resid(&out_kb[d..], &ref_kb[d..]);
-        // Speech kept: keyboard-mode output vs DF-only output on click-free speech.
-        let kept = energy(&ref_kb[d..]) / ref_energy;
-        // Per-region click leftovers
-        let (mut rs, mut cs, mut rp, mut cp) = (0f64, 0f64, 0f64, 0f64);
-        for &p in &pos {
-            let w = p..(p + 480).min(len);
-            let ce = energy(&clicks[w.clone()]);
-            let a = &out_kb[(w.start + d).min(len)..(w.end + d).min(len)];
-            let b = &ref_kb[(w.start + d).min(len)..(w.end + d).min(len)];
-            let re = resid(a, b);
-            if speech_frame(p) {
-                rs += re;
-                cs += ce;
-            } else {
-                rp += re;
-                cp += ce;
-            }
-        }
+    let d = crate::dsp::DF_DELAY + crate::dsp::keyboard_delay(hop);
+    for (duck, sens) in [(12.0f32, 0.5f32), (18.0, 0.5), (18.0, 0.3), (18.0, 0.7), (24.0, 0.5)] {
+        let ratio = crate::dsp::ratio_from_sensitivity(sens);
+        let (ref_kb, _, _) = run(speech, Some((duck, ratio)));
+        let (out_kb, _, _) = run(&noisy, Some((duck, ratio)));
+        let (s, p) = click_levels(&out_kb, &ref_kb, &clicks, &pos, d, &is_speech);
+        // How much the guard alters click-free speech (false detections + gate).
+        let kd = crate::dsp::keyboard_delay(hop);
+        let kept = energy(&ref_kb[kd..]) / ref_energy;
+        let distortion = db(resid(&ref_kb[kd..], &ref_df[..len - kd]) / ref_energy);
         println!(
-            "{:<34} {:>9.1} dB   (during speech {:.1} dB, pauses {:.1} dB, speech kept {:.1}%)",
-            format!("DF + keyboard mode, duck {duck} dB"),
-            db(r / click_e),
-            db(rs / cs.max(1e-20)),
-            db(rp / cp.max(1e-20)),
-            kept * 100.0
+            "{:<40} {:>11.1} dB {:>9.1} dB {:>10.1}%   (change to clean speech {:.1} dB)",
+            format!("keyboard mode, remove {duck} dB, sens {sens}"),
+            s,
+            p,
+            kept * 100.0,
+            distortion
         );
         assert!(kept > 0.85, "keyboard mode removed too much speech: {kept}");
     }
     assert!(rtf < 1.0, "not real-time on this machine");
-}
-
-
-fn frame_hf(x: &[f32], hop: usize, fc: f32) -> Vec<f32> {
-    let mut hp = crate::dsp::HighPass::new(fc, SR as f32);
-    x.chunks_exact(hop).map(|f| hp.energy(f)).collect()
-}
-
-fn percentile(v: &mut Vec<f32>, q: f32) -> f32 {
-    if v.is_empty() {
-        return f32::NAN;
-    }
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    v[((v.len() - 1) as f32 * q) as usize]
-}
-
-/// Diagnostics for tuning the click detector: how well does "high-band energy jump over its
-/// recent median" separate click frames from speech frames, on the raw input vs after the model?
-#[test]
-#[ignore]
-fn eval_click_detector_features() {
-    let path = std::env::var("QUIETMIC_EVAL_WAV").expect("set QUIETMIC_EVAL_WAV");
-    let speech = load_wav(&path);
-    let hop = 480;
-    let len = speech.len() / hop * hop;
-    let speech = &speech[..len];
-    let peak = speech.iter().fold(0f32, |m, s| m.max(s.abs()));
-    let (clicks, pos) = make_clicks(len, peak * 0.8);
-    let noisy: Vec<f32> = speech.iter().zip(&clicks).map(|(a, b)| a + b).collect();
-    let (ref_df, lsnr_ref, _) = run(speech, false, 0.0);
-    let (out_df, _, _) = run(&noisy, false, 0.0);
-
-    // Model delay via cross-correlation of output with input speech.
-    let n = (SR * 4).min(len - 4000);
-    let mut best = (0usize, f64::MIN);
-    for lag in 0..3000 {
-        let c: f64 = (0..n).step_by(2).map(|i| ref_df[i + lag] as f64 * speech[i] as f64).sum();
-        if c > best.1 {
-            best = (lag, c);
-        }
-    }
-    let delay = best.0;
-    println!("\n=== click detector diagnostics ===\nmodel delay: {delay} samples ({:.1} ms)", delay as f32 / 48.0);
-
-    let click_frames: std::collections::HashSet<usize> = pos.iter().map(|p| p / hop).collect();
-    for fc in [2000.0f32, 4000.0, 6000.0] {
-        for (name, sig, d) in [("input ", &noisy, 0usize), ("output", &out_df, delay)] {
-            let hf = frame_hf(sig, hop, fc);
-            let mut click_r = Vec::new();
-            let mut click_r_sp = Vec::new();
-            let mut other_r = Vec::new();
-            for k in 12..hf.len() - 3 {
-                let mut prev: Vec<f32> = hf[k - 10..k].to_vec();
-                let med = percentile(&mut prev, 0.5).max(1e-9);
-                let r = hf[k].max(hf[k + 1]) / med; // allow for smear into next frame
-                let src = (k * hop).saturating_sub(d) / hop; // input frame this corresponds to
-                let is_click = click_frames.contains(&src) || click_frames.contains(&(src.saturating_sub(1)));
-                let sp = lsnr_ref.get(src).map(|&l| l > 0.0).unwrap_or(false);
-                if is_click {
-                    click_r.push(r);
-                    if sp {
-                        click_r_sp.push(r);
-                    }
-                } else if !click_frames.contains(&(src + 1)) {
-                    other_r.push(r);
-                }
-            }
-            let fp = |t: f32| other_r.iter().filter(|&&r| r > t).count() as f32 / other_r.len() as f32 * 100.0;
-            let tp = |v: &Vec<f32>, t: f32| v.iter().filter(|&&r| r > t).count() as f32 / v.len().max(1) as f32 * 100.0;
-            println!(
-                "{name} hp {fc:>4} Hz | click ratio p10 {:>6.1} p50 {:>6.1} | in-speech p10 {:>6.1} p50 {:>6.1} | detect@4x {:>3.0}%/{:>3.0}% fp {:>4.1}% | @8x {:>3.0}%/{:>3.0}% fp {:>4.1}% | @16x {:>3.0}%/{:>3.0}% fp {:>4.1}%",
-                percentile(&mut click_r.clone(), 0.1),
-                percentile(&mut click_r.clone(), 0.5),
-                percentile(&mut click_r_sp.clone(), 0.1),
-                percentile(&mut click_r_sp.clone(), 0.5),
-                tp(&click_r, 4.0), tp(&click_r_sp, 4.0), fp(4.0),
-                tp(&click_r, 8.0), tp(&click_r_sp, 8.0), fp(8.0),
-                tp(&click_r, 16.0), tp(&click_r_sp, 16.0), fp(16.0),
-            );
-        }
-    }
-    let _ = (&out_df, &ref_df);
 }

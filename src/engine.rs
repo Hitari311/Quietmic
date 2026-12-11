@@ -35,6 +35,7 @@ pub struct Shared {
     pub gate: AtomicBool,
     pub keyboard_mode: AtomicBool,
     click_duck_db: AtomicU32,
+    click_ratio: AtomicU32,
     gate_thresh_db: AtomicU32,
     volume: AtomicU32,
     in_peak: AtomicU32,
@@ -57,6 +58,7 @@ impl Shared {
             gate: AtomicBool::new(false),
             keyboard_mode: AtomicBool::new(true),
             click_duck_db: AtomicU32::new(0),
+            click_ratio: AtomicU32::new(0),
             gate_thresh_db: AtomicU32::new(0),
             volume: AtomicU32::new(0),
             in_peak: AtomicU32::new(0),
@@ -73,6 +75,7 @@ impl Shared {
         st(&s.gate_thresh_db, -5.0);
         st(&s.volume, 1.0);
         st(&s.click_duck_db, 12.0);
+        st(&s.click_ratio, crate::dsp::DEFAULT_CLICK_RATIO);
         Arc::new(s)
     }
     pub fn set_atten_db(&self, v: f32) {
@@ -83,6 +86,10 @@ impl Shared {
     }
     pub fn set_click_duck_db(&self, v: f32) {
         st(&self.click_duck_db, v)
+    }
+    /// Click sensitivity: 0 (few) ..= 1 (many) mapped to a detection ratio.
+    pub fn set_click_sensitivity(&self, x: f32) {
+        st(&self.click_ratio, crate::dsp::ratio_from_sensitivity(x))
     }
     pub fn set_volume(&self, v: f32) {
         st(&self.volume, v)
@@ -548,7 +555,7 @@ fn dsp_loop(
             }
             let thresh = ld(&shared.gate_thresh_db);
             let open = if kb {
-                guard.process(&mut enhanced, lsnr, thresh, ld(&shared.click_duck_db), true)
+                guard.process(&mut enhanced, frame, lsnr, thresh, ld(&shared.click_duck_db), ld(&shared.click_ratio))
             } else {
                 let gate_on = enabled && shared.gate.load(Ordering::Relaxed);
                 gate.process(&mut enhanced, lsnr, gate_on, thresh)

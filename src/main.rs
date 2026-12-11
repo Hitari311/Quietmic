@@ -30,6 +30,8 @@ struct Settings {
     /// Look-ahead gate + click ducker for keyboard/mouse noise.
     keyboard_mode: bool,
     click_duck_db: f32,
+    /// 0 = only loud clicks … 1 = very sensitive.
+    click_sensitivity: f32,
     /// Output volume in dB (limited so it never clips).
     volume_db: f32,
     monitor: bool,
@@ -49,7 +51,8 @@ impl Default for Settings {
             gate: false,
             gate_thresh_db: -5.0,
             keyboard_mode: true,
-            click_duck_db: 12.0,
+            click_duck_db: 18.0,
+            click_sensitivity: 0.5,
             volume_db: 0.0,
             monitor: false,
             monitor_device: None,
@@ -134,6 +137,7 @@ impl App {
         self.shared.set_gate_thresh_db(self.s.gate_thresh_db);
         self.shared.keyboard_mode.store(self.s.keyboard_mode, Ordering::Relaxed);
         self.shared.set_click_duck_db(self.s.click_duck_db);
+        self.shared.set_click_sensitivity(self.s.click_sensitivity);
         self.shared.set_volume(10f32.powf(self.s.volume_db / 20.0));
     }
 
@@ -336,6 +340,10 @@ impl eframe::App for App {
                 changed |= ui
                     .add(egui::Slider::new(&mut self.s.click_duck_db, 0.0..=24.0).text("click removal while talking (dB)").step_by(1.0))
                     .on_hover_text("How much a click is turned down when it happens while you're speaking. 0 = off.")
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(&mut self.s.click_sensitivity, 0.0..=1.0).text("click detection sensitivity"))
+                    .on_hover_text("Higher catches softer clicks but may slightly dull sharp consonants like \"t\" and \"k\".")
                     .changed();
             } else {
                 changed |= ui
