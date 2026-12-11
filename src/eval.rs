@@ -223,12 +223,10 @@ fn scenario(label: &str, speech: &[f32], tag: &str) {
     let ideal_e = energy(&ideal);
     let k = |pre_floor: f32, cutoff: f32, only_speech: bool, onset: f32| Kb { post_duck: 0.0, onset, pre_floor, cutoff, only_speech };
     let configs = [
-        ("gate only", k(0.0, 2000.0, false, 10.0)),
-        ("PRE 30 dB >2k", k(30.0, 2000.0, false, 10.0)),
-        ("PRE 30 dB >2k, only while talking", k(30.0, 2000.0, true, 10.0)),
-        ("PRE 30 dB >1k", k(30.0, 1000.0, false, 10.0)),
-        ("PRE 30 dB >1k, only while talking", k(30.0, 1000.0, true, 10.0)),
-        ("PRE 30 dB >1k, only while talking, sens 0.8", k(30.0, 1000.0, true, 5.7)),
+        ("gate only", k(0.0, 1000.0, false, 10.0)),
+        ("keyboard mode (default)", k(30.0, crate::dsp::PRE_CUTOFF, false, 10.0)),
+        ("keyboard mode, sensitivity 0", k(30.0, crate::dsp::PRE_CUTOFF, false, 25.0)),
+        ("keyboard mode, sensitivity 0.8", k(30.0, crate::dsp::PRE_CUTOFF, false, 5.7)),
     ];
     for (name, k) in configs {
         let (ref_kb, _, _, false_det) = run(speech, Some(k));
@@ -243,7 +241,7 @@ fn scenario(label: &str, speech: &[f32], tag: &str) {
             "{:<44} {:>6.1} dB {:>6.1} dB {:>6.1} dB {:>6.1} dB {:>6} {:>6} {:>6.1} dB",
             name, l[0], l[1], l[2], l[3], found, false_det, dmg
         );
-        if name == "PRE 30 dB >2k, only while talking" {
+        if name == "keyboard mode (default)" {
             write_wav(&format!("eval-audio/{tag}_3_keyboard_mode.wav"), &out_kb);
         }
     }

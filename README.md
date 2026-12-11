@@ -30,10 +30,13 @@ Real mic ──► QuietMic (DeepFilterNet3 → voice gate → volume/limiter) �
 | Control | What it does |
 |---|---|
 | Noise suppression ON/OFF | Instant bypass to compare before/after (the model keeps running, so no glitch) |
+| ⌨ Keyboard & mouse mode | On by default. Removes key/mouse clicks *before* the AI hears them and stops clicks from opening your mic. Adds ~40 ms delay |
+| Click removal (dB) | How strongly detected clicks are removed (default 30) |
+| Click detection sensitivity | Higher catches softer clicks; lower = fewer false hits on sharp consonants |
 | Strength (dB) | 100 = remove all non-voice (Krisp-like). 20–40 keeps some room ambience |
 | Output volume | ±12 dB, with a limiter so it never clips |
-| Full silence between words | Voice gate: hard-mutes when the model hears no speech (kills keyboard clicks while you're quiet) |
-| Gate sensitivity | Lower opens for quieter voices; raise if noise still slips through |
+| Full silence between words | (when keyboard mode is off) hard-mutes when the model hears no speech |
+| Voice sensitivity | Lower opens for quieter voices; raise if noise still slips through |
 | Hear myself | Plays the cleaned voice to your headphones for testing |
 | Startup | Auto-turn-on, and open with Windows (minimized) |
 
@@ -42,10 +45,27 @@ retrying at login until your audio devices appear. Only one copy can run at a ti
 
 Settings: `%APPDATA%\QuietMic\settings.json`.
 
+## How keyboard mode works
+
+Measured in CI on real speech with synthetic key clicks (see `src/eval.rs`):
+
+1. **Click detector** on the raw mic at 1 ms resolution: the band above 6 kHz must jump 10× over
+   the previous 4 ms (clicks start instantly, speech ramps up) and 6× over the 200 ms median, then
+   fall back within 7 ms (so "sss" / "shh" are not clicks). Quiet room: ~75% of clicks found,
+   ~0.3 false hits per second; at the lowest sensitivity, zero false hits.
+2. **Pre-model declicker**: the click's band above 1 kHz is cross-faded out
+   with a linear-phase filter *before* DeepFilterNet. This matters because DeepFilterNet
+   reacts to a click in the middle of a word by briefly distorting the voice around it; removing
+   the click first cut that error by ~11 dB in the quiet-room test, and click leftovers in pauses
+   (above 2 kHz) by a further ~7 dB vs. DeepFilterNet alone.
+3. **Look-ahead voice gate** after the model: it only opens for ≥ 30 ms of sustained speech, so a
+   click alone can never open the mic, and since it looks 30 ms ahead, word onsets are not cut.
+
 ## Build
 
-GitHub Actions builds and tests `quietmic.exe` on every push. Locally: install Rust, then
-`cargo build --release`. The model is embedded in the exe; no Python, PyTorch or internet needed.
+GitHub Actions builds and tests `quietmic.exe` on every push, runs the real-speech evaluation,
+and uploads before/after WAVs ("QuietMic-eval-audio") so you can listen. Locally: install Rust,
+then `cargo build --release`. The model is embedded in the exe; no Python, PyTorch or internet needed.
 
 ## Notes
 

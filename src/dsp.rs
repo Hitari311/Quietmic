@@ -288,7 +288,7 @@ pub fn detect_clicks(x: &[f32], sr: f32, p: DetParams) -> Vec<i64> {
 /// Delay the pre-declicker adds before the model (10 ms).
 pub const PRE_DELAY: usize = 480;
 /// Frequencies above this are removed around a click.
-pub const PRE_CUTOFF: f32 = 2000.0;
+pub const PRE_CUTOFF: f32 = 1000.0; // CI: same in-speech result as 2 kHz, much better in pauses
 const PRE_CONFIRM_BLOCKS: u32 = 7;
 const PRE_BEFORE: i64 = 48; // 1 ms before the click onset
 const PRE_AFTER: i64 = 336; // 7 ms after
@@ -297,7 +297,7 @@ const PRE_RAMP: i64 = 24;
 /// Removes key/mouse clicks from the raw mic *before* DeepFilterNet hears them.
 /// (When the model hears a click in the middle of a word it briefly mangles the voice around it,
 /// which is much more audible than the click; removing the click first prevents that.)
-/// Clicks are detected at 1 ms resolution, confirmed within 7 ms, and their high band (> 2 kHz)
+/// Clicks are detected at 1 ms resolution, confirmed within 7 ms, and their band above 1 kHz
 /// is cross-faded out with a linear-phase filter. Adds `PRE_DELAY` samples of latency.
 pub struct PreDeclick {
     det: ClickDetector,
