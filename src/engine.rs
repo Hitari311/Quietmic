@@ -54,6 +54,12 @@ pub struct Shared {
     /// Set by audio error callbacks (device unplugged, format changed...). GUI restarts the engine.
     pub device_error: AtomicBool,
     pub status: Mutex<String>,
+    /// True while an engine is running (set by the audio host thread).
+    pub running: AtomicBool,
+    /// True while the host is waiting to retry a failed start.
+    pub retrying: AtomicBool,
+    info: Mutex<String>,
+    error: Mutex<Option<String>>,
     rec_left: AtomicU32,
     rec_total: AtomicU32,
     rec_raw: Mutex<Vec<f32>>,
@@ -82,6 +88,10 @@ impl Shared {
             model_ready: AtomicBool::new(false),
             device_error: AtomicBool::new(false),
             status: Mutex::new(String::from("Stopped")),
+            running: AtomicBool::new(false),
+            retrying: AtomicBool::new(false),
+            info: Mutex::new(String::new()),
+            error: Mutex::new(None),
             rec_left: AtomicU32::new(0),
             rec_total: AtomicU32::new(1),
             rec_raw: Mutex::new(Vec::new()),
@@ -133,6 +143,17 @@ impl Shared {
     }
     pub fn status(&self) -> String {
         self.status.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+    pub fn info(&self) -> String {
+        self.info.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+    pub fn error(&self) -> Option<String> {
+        self.error.lock().ok().and_then(|g| g.clone())
+    }
+    fn set_error(&self, e: Option<String>) {
+        if let Ok(mut g) = self.error.lock() {
+            *g = e;
+        }
     }
     /// Start recording `secs` of mic input and cleaned output (48 kHz) for the voice test.
     pub fn start_recording(&self, secs: f32) {
@@ -747,4 +768,111 @@ pub fn latency_ms(keyboard_mode: bool) -> f32 {
         0.0
     };
     model + kb + TARGET_QUEUE_MS as f32 + 10.0
+}
+
+
+/// What the audio host should run.
+#[derive(Clone, PartialEq)]
+pub struct RunConfig {
+    pub input: Option<String>,
+    pub output: Option<String>,
+    /// Some("") = monitor on default speakers.
+    pub monitor: Option<String>,
+}
+
+enum HostCmd {
+    Run(RunConfig),
+    Stop,
+}
+
+/// Owns the audio engine on its own thread, so starting, stopping and auto-reconnecting keep
+/// working while the window is hidden in the tray (when the UI isn't redrawing).
+pub struct AudioHost {
+    tx: std::sync::mpsc::Sender<HostCmd>,
+}
+
+impl AudioHost {
+    pub fn spawn(shared: Arc<Shared>) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<HostCmd>();
+        std::thread::Builder::new()
+            .name("quietmic-host".into())
+            .spawn(move || host_loop(rx, shared))
+            .expect("spawn audio host");
+        Self { tx }
+    }
+    pub fn run(&self, cfg: RunConfig) {
+        let _ = self.tx.send(HostCmd::Run(cfg));
+    }
+    pub fn stop(&self) {
+        let _ = self.tx.send(HostCmd::Stop);
+    }
+}
+
+fn host_loop(rx: std::sync::mpsc::Receiver<HostCmd>, shared: Arc<Shared>) {
+    use std::sync::mpsc::RecvTimeoutError;
+    let mut engine: Option<Engine> = None;
+    let mut cfg: Option<RunConfig> = None;
+    let mut retry_at: Option<Instant> = None;
+
+    let try_start = |cfg: &RunConfig, engine: &mut Option<Engine>, retry_at: &mut Option<Instant>| {
+        *engine = None;
+        match Engine::start(cfg.input.as_deref(), cfg.output.as_deref(), cfg.monitor.as_deref(), shared.clone()) {
+            Ok(e) => {
+                if let Ok(mut g) = shared.info.lock() {
+                    *g = e.info.clone();
+                }
+                shared.set_error(None);
+                *engine = Some(e);
+                *retry_at = None;
+            }
+            Err(e) => {
+                shared.set_error(Some(format!("{e:#}")));
+                shared.set_status("Waiting for device…");
+                *retry_at = Some(Instant::now() + Duration::from_secs(3));
+            }
+        }
+    };
+
+    loop {
+        match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(HostCmd::Run(c)) => {
+                cfg = Some(c.clone());
+                try_start(&c, &mut engine, &mut retry_at);
+            }
+            Ok(HostCmd::Stop) => {
+                cfg = None;
+                engine = None;
+                retry_at = None;
+                shared.set_error(None);
+                shared.set_status("Stopped");
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        // Supervise: recover from unplugged/changed devices and failed starts (e.g. at login,
+        // when audio devices appear a few seconds after the app).
+        if let Some(c) = &cfg {
+            let dead = match &engine {
+                Some(e) => !e.is_alive() || shared.device_error.load(Ordering::Relaxed),
+                None => false,
+            };
+            if dead {
+                let st = shared.status();
+                engine = None;
+                shared.set_error(Some(format!("{st} — reconnecting…")));
+                retry_at = Some(Instant::now() + Duration::from_secs(2));
+            }
+            if engine.is_none() && retry_at.map_or(false, |t| Instant::now() >= t) {
+                let c = c.clone();
+                try_start(&c, &mut engine, &mut retry_at);
+            }
+        }
+        shared.running.store(engine.is_some(), Ordering::Relaxed);
+        shared.retrying.store(engine.is_none() && retry_at.is_some(), Ordering::Relaxed);
+        if engine.is_none() {
+            if let Ok(mut g) = shared.info.lock() {
+                g.clear();
+            }
+        }
+    }
 }

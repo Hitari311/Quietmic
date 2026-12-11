@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
-use engine::{Engine, Shared};
+use engine::Shared;
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
@@ -116,10 +116,10 @@ fn save_settings(s: &Settings) {
 struct App {
     s: Settings,
     shared: Arc<Shared>,
-    engine: Option<Engine>,
-    /// What the user asked for; if true and the engine dies we keep retrying.
+    /// Background thread that owns the audio engine (keeps working while hidden in the tray).
+    host: engine::AudioHost,
+    /// What the user asked for.
     want_running: bool,
-    retry_at: Option<Instant>,
     inputs: Vec<String>,
     outputs: Vec<String>,
     error: Option<String>,
@@ -140,12 +140,12 @@ struct App {
 impl App {
     fn new(ctx: &egui::Context, start_minimized: bool, lock: Option<platform::InstanceLock>) -> Self {
         let s = load_settings();
+        let shared = Shared::new();
         let mut app = Self {
             want_running: s.autostart && s.output.is_some(),
             s,
-            shared: Shared::new(),
-            engine: None,
-            retry_at: None,
+            host: engine::AudioHost::spawn(shared.clone()),
+            shared,
             inputs: engine::input_names(),
             outputs: engine::output_names(),
             error: None,
@@ -186,69 +186,29 @@ impl App {
     }
 
     fn start(&mut self) {
-        self.engine = None;
         if self.s.output.is_none() {
             // Never fall back to the default speakers: you'd hear yourself (and maybe feedback).
             self.error = Some("Pick where to send your cleaned voice first (\"CABLE Input\").".into());
-            self.retry_at = None;
+            self.want_running = false;
+            self.host.stop();
             return;
         }
+        self.error = None;
         let monitor = if self.s.monitor {
             Some(self.s.monitor_device.clone().unwrap_or_default())
         } else {
             None
         };
-        match Engine::start(
-            self.s.input.as_deref(),
-            self.s.output.as_deref(),
-            monitor.as_deref(),
-            self.shared.clone(),
-        ) {
-            Ok(e) => {
-                self.engine = Some(e);
-                self.error = None;
-                self.retry_at = None;
-            }
-            Err(e) => {
-                self.error = Some(format!("{e:#}"));
-                self.shared.set_status("Waiting for device…");
-                self.retry_at = Some(Instant::now() + Duration::from_secs(3));
-            }
-        }
+        self.host.run(engine::RunConfig { input: self.s.input.clone(), output: self.s.output.clone(), monitor });
     }
 
     fn stop(&mut self) {
-        self.engine = None;
-        self.retry_at = None;
         self.error = None;
-        self.shared.set_status("Stopped");
+        self.host.stop();
     }
 
-    /// Recover from unplugged/changed devices and failed starts (e.g. at Windows login,
-    /// when audio devices show up a few seconds after the app).
-    fn supervise(&mut self) {
-        if !self.want_running {
-            return;
-        }
-        let dead = match &self.engine {
-            Some(e) => !e.is_alive() || self.shared.device_error.load(Ordering::Relaxed),
-            None => false,
-        };
-        if dead {
-            let st = self.shared.status();
-            self.engine = None;
-            self.error = Some(format!("{st} — reconnecting…"));
-            self.retry_at = Some(Instant::now() + Duration::from_secs(2));
-        }
-        if self.engine.is_none() {
-            if let Some(t) = self.retry_at {
-                if Instant::now() >= t {
-                    self.inputs = engine::input_names();
-                    self.outputs = engine::output_names();
-                    self.start();
-                }
-            }
-        }
+    fn running(&self) -> bool {
+        self.shared.running.load(Ordering::Relaxed)
     }
 }
 
@@ -340,7 +300,6 @@ impl eframe::App for App {
             }
         }
         ctx.request_repaint_after(Duration::from_millis(50));
-        self.supervise();
 
         // Noise suppression may have been toggled from the tray menu.
         let shared_on = self.shared.enabled.load(Ordering::Relaxed);
@@ -431,8 +390,7 @@ impl eframe::App for App {
 
                 ui.separator();
                 ui.horizontal(|ui| {
-                    let running = self.engine.is_some();
-                    let label = if running || self.retry_at.is_some() { "■ Stop" } else { "▶ Start" };
+                    let label = if self.want_running { "■ Stop" } else { "▶ Start" };
                     if ui.add_sized([110.0, 32.0], egui::Button::new(label)).clicked() {
                         toggle_run = true;
                     }
@@ -454,7 +412,7 @@ impl eframe::App for App {
                         .checkbox(&mut self.s.keyboard_mode, "⌨ Keyboard & mouse mode")
                         .on_hover_text("Removes key and mouse clicks before the AI hears them, and clicks can never open your mic on their own. Looks ahead so words aren't cut off (adds about 40 ms delay).")
                         .changed();
-                    if (self.s.keyboard_mode || self.s.gate) && self.engine.is_some() && self.s.enabled {
+                    if (self.s.keyboard_mode || self.s.gate) && self.running() && self.s.enabled {
                         let (c, t) = if self.shared.gate_open() {
                             (egui::Color32::from_rgb(70, 180, 100), "● mic open")
                         } else {
@@ -517,7 +475,7 @@ impl eframe::App for App {
                         let has_clip = self.shared.has_recording();
                         ui.horizontal(|ui| {
                             if ui
-                                .add_enabled(self.engine.is_some(), egui::Button::new("⏺ Record 6 s"))
+                                .add_enabled(self.running(), egui::Button::new("⏺ Record 6 s"))
                                 .on_disabled_hover_text("Press Start first")
                                 .clicked()
                             {
@@ -596,24 +554,25 @@ impl eframe::App for App {
                         "Your mic is clipping (too loud) — this distorts your voice before any cleaning.\nLower the mic volume in Windows Sound settings (Recording → your mic → Levels).",
                     );
                 }
-                if self.engine.is_some() {
+                if self.running() {
                     ui.small(format!(
                         "Added delay ≈ {:.0} ms{}",
                         engine::latency_ms(self.s.keyboard_mode && self.s.enabled),
                         if self.s.keyboard_mode && self.s.enabled { " (keyboard mode adds ~41 ms)" } else { "" }
                     ));
                 }
-                if self.engine.is_some() && load > 0.8 {
+                if self.running() && load > 0.8 {
                     ui.colored_label(
                         egui::Color32::LIGHT_RED,
                         "Your CPU is barely keeping up — close heavy apps or expect crackles.",
                     );
                 }
-                if let Some(e) = &self.engine {
-                    ui.small(e.info.as_str());
+                let info = self.shared.info();
+                if !info.is_empty() {
+                    ui.small(info);
                 }
-                if let Some(err) = &self.error {
-                    ui.colored_label(egui::Color32::LIGHT_RED, err.as_str());
+                if let Some(err) = self.error.clone().or_else(|| self.shared.error()) {
+                    ui.colored_label(egui::Color32::LIGHT_RED, err);
                 }
                 if let Some(n) = &self.note {
                     ui.small(n.as_str());
@@ -625,7 +584,7 @@ impl eframe::App for App {
             self.handle_test(a);
         }
         if toggle_run {
-            if self.engine.is_some() || self.retry_at.is_some() {
+            if self.want_running {
                 self.want_running = false;
                 self.stop();
             } else {
