@@ -879,6 +879,7 @@ fn host_loop(rx: std::sync::mpsc::Receiver<HostCmd>, shared: Arc<Shared>) {
         *engine = None;
         match Engine::start(cfg.input.as_deref(), cfg.output.as_deref(), cfg.monitor.as_deref(), shared.clone()) {
             Ok(e) => {
+                crate::platform::log(&format!("started: {}", e.info.replace('\n', " | ")));
                 if let Ok(mut g) = shared.info.lock() {
                     *g = e.info.clone();
                 }
@@ -887,6 +888,7 @@ fn host_loop(rx: std::sync::mpsc::Receiver<HostCmd>, shared: Arc<Shared>) {
                 *retry_at = None;
             }
             Err(e) => {
+                crate::platform::log(&format!("start failed: {e:#}"));
                 shared.set_error(Some(format!("{e:#}")));
                 shared.set_status("Waiting for device…");
                 *retry_at = Some(Instant::now() + Duration::from_secs(3));
@@ -901,6 +903,7 @@ fn host_loop(rx: std::sync::mpsc::Receiver<HostCmd>, shared: Arc<Shared>) {
                 try_start(&c, &mut engine, &mut retry_at);
             }
             Ok(HostCmd::Stop) => {
+                crate::platform::log(&format!("stopped by user; glitches {}", shared.glitches()));
                 cfg = None;
                 engine = None;
                 retry_at = None;
@@ -920,11 +923,16 @@ fn host_loop(rx: std::sync::mpsc::Receiver<HostCmd>, shared: Arc<Shared>) {
             tick = tick.wrapping_add(1);
             // Every ~2 s: follow Windows default-device changes for "System default" choices.
             if !dead && tick % 8 == 0 && engine.as_ref().map_or(false, |e| e.default_changed(c)) {
+                crate::platform::log("Windows default device changed: switching");
                 let c = c.clone();
                 try_start(&c, &mut engine, &mut retry_at);
             }
             if dead {
                 let st = shared.status();
+                crate::platform::log(&format!(
+                    "engine stopped ({st}); glitches so far {}; reconnecting",
+                    shared.glitches()
+                ));
                 engine = None;
                 shared.set_error(Some(format!("{st} — reconnecting…")));
                 retry_at = Some(Instant::now() + Duration::from_secs(2));

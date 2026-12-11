@@ -568,6 +568,11 @@ impl eframe::App for App {
                         .checkbox(&mut self.s.close_to_tray, "Closing the window keeps QuietMic running in the tray")
                         .on_hover_text("Right-click the tray icon to show the window, toggle noise suppression, or quit.")
                         .changed();
+                    if ui.button("📂 Open log folder").on_hover_text("quietmic.log: starts, errors, reconnects. Attach it when reporting a problem.").clicked() {
+                        if let Some(d) = platform::app_dir() {
+                            platform::open_folder(&d);
+                        }
+                    }
                     if ui
                         .button("↺ Reset to recommended settings")
                         .on_hover_text("Restores the tested defaults. Your microphone / cable / headphone choices are kept.")
@@ -675,6 +680,7 @@ impl eframe::App for App {
 }
 
 fn main() -> eframe::Result<()> {
+    platform::install_panic_log();
     let Some(lock) = platform::single_instance() else {
         // Another QuietMic is already running (maybe hidden in the tray): bring it to the front
         // instead of starting a second copy that would fight over the cable.
@@ -682,6 +688,7 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     };
     let minimized = std::env::args().any(|a| a == "--minimized");
+    platform::log(&format!("QuietMic {} starting{}", env!("CARGO_PKG_VERSION"), if minimized { " (minimized)" } else { "" }));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([500.0, 600.0])
