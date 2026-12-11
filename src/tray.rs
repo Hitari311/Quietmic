@@ -15,6 +15,7 @@ use crate::engine::Shared;
 pub struct Tray {
     icon: TrayIcon,
     toggle: CheckMenuItem,
+    mute: CheckMenuItem,
     shown_on: std::cell::Cell<bool>,
 }
 
@@ -22,9 +23,10 @@ impl Tray {
     pub fn new(ctx: egui::Context, shared: Arc<Shared>) -> Option<Self> {
         let menu = Menu::new();
         let show = MenuItem::new("Show QuietMic", true, None);
-        let toggle = CheckMenuItem::new("Noise suppression", true, shared.enabled.load(Ordering::Relaxed), None);
+        let toggle = CheckMenuItem::new("Noise suppression   (Ctrl+Shift+N)", true, shared.enabled.load(Ordering::Relaxed), None);
+        let mute = CheckMenuItem::new("Mute mic   (Ctrl+Shift+M)", true, shared.muted.load(Ordering::Relaxed), None);
         let quit = MenuItem::new("Quit QuietMic", true, None);
-        menu.append_items(&[&show, &toggle, &PredefinedMenuItem::separator(), &quit]).ok()?;
+        menu.append_items(&[&show, &toggle, &mute, &PredefinedMenuItem::separator(), &quit]).ok()?;
 
         let on = shared.enabled.load(Ordering::Relaxed);
         let icon = TrayIconBuilder::new()
@@ -35,6 +37,7 @@ impl Tray {
             .ok()?;
 
         let (show_id, toggle_id, quit_id) = (show.id().clone(), toggle.id().clone(), quit.id().clone());
+        let mute_id = mute.id().clone();
         MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
             if e.id == show_id {
                 show_window();
@@ -43,14 +46,22 @@ impl Tray {
                 let on = !shared.enabled.load(Ordering::Relaxed);
                 shared.enabled.store(on, Ordering::Relaxed);
                 ctx.request_repaint();
+            } else if e.id == mute_id {
+                let m = !shared.muted.load(Ordering::Relaxed);
+                shared.muted.store(m, Ordering::Relaxed);
+                ctx.request_repaint();
             } else if e.id == quit_id {
                 std::process::exit(0);
             }
         }));
-        Some(Self { icon, toggle, shown_on: std::cell::Cell::new(on) })
+        Some(Self { icon, toggle, mute, shown_on: std::cell::Cell::new(on) })
     }
 
     /// Keep the tray checkbox in sync when suppression is toggled from the window.
+    pub fn set_muted(&self, m: bool) {
+        self.mute.set_checked(m);
+    }
+
     pub fn set_enabled(&self, on: bool) {
         self.toggle.set_checked(on);
         if self.shown_on.get() != on {

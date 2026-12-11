@@ -7,6 +7,8 @@ mod eval;
 mod platform;
 mod resample;
 #[cfg(windows)]
+mod hotkeys;
+#[cfg(windows)]
 mod tray;
 
 use std::path::PathBuf;
@@ -135,6 +137,8 @@ struct App {
     clip_warn_until: Option<Instant>,
     #[cfg(windows)]
     tray: Option<tray::Tray>,
+    #[cfg(windows)]
+    hotkeys: Option<hotkeys::Hotkeys>,
 }
 
 impl App {
@@ -160,11 +164,14 @@ impl App {
             clip_warn_until: None,
             #[cfg(windows)]
             tray: None,
+            #[cfg(windows)]
+            hotkeys: None,
         };
         app.push_settings();
         #[cfg(windows)]
         {
             app.tray = tray::Tray::new(ctx.clone(), app.shared.clone());
+            app.hotkeys = hotkeys::setup(app.shared.clone(), ctx.clone());
         }
         #[cfg(not(windows))]
         let _ = ctx;
@@ -310,6 +317,7 @@ impl eframe::App for App {
         #[cfg(windows)]
         if let Some(t) = &self.tray {
             t.set_enabled(self.s.enabled);
+            t.set_muted(self.shared.muted.load(Ordering::Relaxed));
         }
         // Closing the window hides it to the tray; the mic keeps working in Discord/Telegram.
         #[cfg(windows)]
@@ -397,6 +405,19 @@ impl eframe::App for App {
                     let label = if self.want_running { "■ Stop" } else { "▶ Start" };
                     if ui.add_sized([110.0, 32.0], egui::Button::new(label)).clicked() {
                         toggle_run = true;
+                    }
+                    let muted = self.shared.muted.load(Ordering::Relaxed);
+                    let mute_text = if muted {
+                        egui::RichText::new("🎤 MUTED").color(egui::Color32::from_rgb(230, 80, 70)).strong()
+                    } else {
+                        egui::RichText::new("🎤 Mute")
+                    };
+                    if ui
+                        .selectable_label(muted, mute_text)
+                        .on_hover_text("Mute your cleaned mic everywhere. Hotkey: Ctrl+Shift+M (works in any app)")
+                        .clicked()
+                    {
+                        self.shared.muted.store(!muted, Ordering::Relaxed);
                     }
                     let label = if self.s.enabled { "🔇 Noise suppression ON" } else { "Noise suppression OFF" };
                     changed |= ui.toggle_value(&mut self.s.enabled, label).changed();

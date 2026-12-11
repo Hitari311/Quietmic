@@ -33,6 +33,8 @@ fn ld(a: &AtomicU32) -> f32 {
 /// State shared between the GUI and the audio threads. Lock-free except `status`.
 pub struct Shared {
     pub enabled: AtomicBool,
+    /// Mic muted: silence is sent to the cable (hotkey Ctrl+Shift+M).
+    pub muted: AtomicBool,
     atten_db: AtomicU32,
     pub gate: AtomicBool,
     pub keyboard_mode: AtomicBool,
@@ -70,6 +72,7 @@ impl Shared {
     pub fn new() -> Arc<Self> {
         let s = Self {
             enabled: AtomicBool::new(true),
+            muted: AtomicBool::new(false),
             atten_db: AtomicU32::new(0),
             gate: AtomicBool::new(false),
             keyboard_mode: AtomicBool::new(true),
@@ -608,6 +611,7 @@ fn dsp_loop(
     let mut declicked = vec![0f32; hop];
     let mut kb_was = false;
     let mut limiter = Limiter::new();
+    let mut mute_gain = 1.0f32;
     let mut load_avg = 0.0f32;
 
     // Throw away whatever piled up while the model was loading.
@@ -685,6 +689,16 @@ fn dsp_loop(
                 gate.process(&mut enhanced, lsnr, gate_on, thresh)
             };
             limiter.process(&mut enhanced, ld(&shared.volume));
+            // Mute with a short fade so it doesn't click.
+            let mute_target = if shared.muted.load(Ordering::Relaxed) { 0.0 } else { 1.0 };
+            if mute_gain != mute_target || mute_target == 0.0 {
+                let n = enhanced.len() as f32;
+                for (i, s) in enhanced.iter_mut().enumerate() {
+                    let g = mute_gain + (mute_target - mute_gain) * (i as f32 / n);
+                    *s *= g;
+                }
+                mute_gain = mute_target;
+            }
             if shared.rec_left.load(Ordering::Relaxed) > 0 {
                 if let (Ok(mut a), Ok(mut b)) = (shared.rec_raw.try_lock(), shared.rec_clean.try_lock()) {
                     a.extend_from_slice(frame);
