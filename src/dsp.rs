@@ -187,7 +187,8 @@ pub struct DetParams {
 
 impl Default for DetParams {
     fn default() -> Self {
-        Self { ratio: DEFAULT_CLICK_RATIO, onset: 1.0, fc: 4000.0, decay: 0.15 }
+        // CI grid search: ~74% of clicks found, ~0.3 false hits/s in a quiet room.
+        Self { ratio: 6.0, onset: DEFAULT_ONSET, fc: 6000.0, decay: 0.3 }
     }
 }
 
@@ -228,7 +229,8 @@ impl ClickDetector {
     }
 
     /// Feeds raw input; pushes confirmed click positions (raw sample index) into `out`.
-    pub(crate) fn feed(&mut self, raw: &[f32], ratio: f32, out: &mut VecDeque<i64>) {
+    /// `onset` overrides the onset sharpness (the user's sensitivity setting).
+    pub(crate) fn feed(&mut self, raw: &[f32], onset: f32, out: &mut VecDeque<i64>) {
         // Median of the recent past, refreshed once per call (every 10 ms).
         if self.hist.len() >= 20 {
             self.scratch.clear();
@@ -256,8 +258,8 @@ impl ClickDetector {
                 }
             } else if self.hist.len() >= 20
                 && e > 1e-9
-                && e > self.baseline.max(1e-10) * ratio
-                && e > prev_max * self.p.onset
+                && e > self.baseline.max(1e-10) * self.p.ratio
+                && e > prev_max * onset
             {
                 self.pending = Some((at, e, 0));
             }
@@ -276,7 +278,7 @@ pub fn detect_clicks(x: &[f32], sr: f32, p: DetParams) -> Vec<i64> {
     let mut d = ClickDetector::new(sr, p);
     let mut out = VecDeque::new();
     for chunk in x.chunks(480) {
-        d.feed(chunk, p.ratio, &mut out);
+        d.feed(chunk, p.onset, &mut out);
     }
     out.into_iter().collect()
 }
@@ -319,18 +321,17 @@ pub const DF_DELAY: usize = 1440;
 const PRE: i64 = 240; // duck from 5 ms before the click...
 const POST: i64 = 720; // ...to 15 ms after (the model smears clicks over its 20 ms window)
 const RAMP: i64 = 96;
-/// Sensitivity: block energy must exceed this × recent median.
-pub const DEFAULT_CLICK_RATIO: f32 = 12.0;
+/// Default onset sharpness: a click's 1 ms energy must be 10× the loudest of the previous 4 ms.
+pub const DEFAULT_ONSET: f32 = 10.0;
 
-/// UI sensitivity 0..=1 → detection ratio 40× (only loud clicks) … 4× (very sensitive).
-/// 0.5 gives the default.
-pub fn ratio_from_sensitivity(x: f32) -> f32 {
+/// UI sensitivity 0..=1 → onset sharpness 25× (only crisp clicks, ~0 false hits) … 4× (very
+/// sensitive). 0.5 gives the default.
+pub fn onset_from_sensitivity(x: f32) -> f32 {
     let x = x.clamp(0.0, 1.0);
-    // log-interpolate 40 → 12 → 4
     if x < 0.5 {
-        40f32 * (12f32 / 40.0).powf(x / 0.5)
+        25f32 * (DEFAULT_ONSET / 25.0).powf(x / 0.5)
     } else {
-        12f32 * (4f32 / 12.0).powf((x - 0.5) / 0.5)
+        DEFAULT_ONSET * (4f32 / DEFAULT_ONSET).powf((x - 0.5) / 0.5)
     }
 }
 
@@ -385,11 +386,11 @@ impl ClickGuard {
         lsnr: f32,
         thresh_db: f32,
         duck_db: f32,
-        click_ratio: f32,
+        click_onset: f32,
     ) -> bool {
         // 1) click detection on the raw mic; positions mapped into model-output time.
         let before = self.clicks.len();
-        self.det.feed(raw, click_ratio, &mut self.clicks);
+        self.det.feed(raw, click_onset, &mut self.clicks);
         for c in self.clicks.iter_mut().skip(before) {
             *c += self.model_delay;
         }
@@ -578,7 +579,7 @@ mod tests {
             // The model often reports a high SNR on a click frame itself.
             let lsnr = if is_click_frame { 12.0 } else { -12.0 };
             let raw = b.clone();
-            g.process(&mut b, &raw, lsnr, -5.0, 12.0, DEFAULT_CLICK_RATIO);
+            g.process(&mut b, &raw, lsnr, -5.0, 12.0, DEFAULT_ONSET);
             total += energy(&b);
         }
         assert!(total < 1e-6, "clicks leaked: {total}");
@@ -597,7 +598,7 @@ mod tests {
             }
             ins.extend_from_slice(&b);
             let raw = b.clone();
-            g.process(&mut b, &raw, if speaking { 15.0 } else { -12.0 }, -5.0, 12.0, DEFAULT_CLICK_RATIO);
+            g.process(&mut b, &raw, if speaking { 15.0 } else { -12.0 }, -5.0, 12.0, DEFAULT_ONSET);
             outs.extend_from_slice(&b);
         }
         // Output is delayed by LOOKAHEAD hops; compare aligned.
@@ -633,7 +634,7 @@ mod tests {
             }
             clickbuf.extend_from_slice(&c);
             let raw = b.clone();
-            g.process(&mut b, &raw, 15.0, -5.0, 12.0, DEFAULT_CLICK_RATIO);
+            g.process(&mut b, &raw, 15.0, -5.0, 12.0, DEFAULT_ONSET);
             outs.extend_from_slice(&b);
         }
         let d = keyboard_delay(HOP);
@@ -673,7 +674,7 @@ mod tests {
             }
             ins.extend_from_slice(&b);
             let raw = b.clone();
-            g.process(&mut b, &raw, 15.0, -5.0, 12.0, DEFAULT_CLICK_RATIO);
+            g.process(&mut b, &raw, 15.0, -5.0, 12.0, DEFAULT_ONSET);
             outs.extend_from_slice(&b);
         }
         let d = keyboard_delay(HOP);

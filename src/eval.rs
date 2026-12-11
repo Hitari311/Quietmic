@@ -82,8 +82,8 @@ fn run(input: &[f32], keyboard: Option<(f32, f32)>) -> (Vec<f32>, Vec<f32>, f32,
                 ArrayViewMut2::from_shape((1, hop), &mut enh[..]).unwrap(),
             )
             .unwrap();
-        if let Some((duck, ratio)) = keyboard {
-            guard.process(&mut enh, frame, lsnr, -5.0, duck, ratio);
+        if let Some((duck, onset)) = keyboard {
+            guard.process(&mut enh, frame, lsnr, -5.0, duck, onset);
         }
         lsnrs.push(lsnr);
         out.extend_from_slice(&enh);
@@ -160,13 +160,23 @@ fn write_wav(path: &str, x: &[f32]) {
 fn eval_keyboard_clicks_on_real_speech() {
     let path = std::env::var("QUIETMIC_EVAL_WAV").expect("set QUIETMIC_EVAL_WAV");
     let speech = load_wav(&path);
+    let len = speech.len() / 480 * 480;
+    let noisy_room = &speech[..len];
+    let (clean, _, _, _) = run(noisy_room, None);
+    let mut rng = Lcg(42);
+    let quiet_room: Vec<f32> = clean.iter().map(|&v| v + 0.002 * rng.next()).collect();
+    scenario("quiet room (clean voice + light hiss)", &quiet_room, "quiet");
+    scenario("noisy room (0 dB SNR)", noisy_room, "noisy");
+}
+
+fn scenario(label: &str, speech: &[f32], tag: &str) {
     let hop = 480;
     let len = speech.len() / hop * hop;
     let speech = &speech[..len];
     let peak = speech.iter().fold(0f32, |m, s| m.max(s.abs()));
     let (clicks, pos) = make_clicks(len, peak * 0.8);
     let noisy: Vec<f32> = speech.iter().zip(&clicks).map(|(a, b)| a + b).collect();
-
+    println!("\n--- scenario: {label} ---");
     println!("\n=== QuietMic evaluation: {} s of real speech, {} clicks ===", len / SR, pos.len());
     let (ref_df, lsnr_ref, rtf, _) = run(speech, None);
     let (out_df, _, _, _) = run(&noisy, None);
@@ -180,15 +190,15 @@ fn eval_keyboard_clicks_on_real_speech() {
     println!("{:<38} {:>6.1} dB {:>6.1} dB {:>6.1} dB {:>6.1} dB {:>7} {:>7} {:>8}", "DeepFilterNet only", l[0], l[1], l[2], l[3], "-", "-", "100%");
 
     let _ = std::fs::create_dir_all("eval-audio");
-    write_wav("eval-audio/1_input_with_clicks.wav", &noisy);
-    write_wav("eval-audio/2_deepfilternet_only.wav", &out_df);
+    write_wav(&format!("eval-audio/{tag}_1_input_with_clicks.wav"), &noisy);
+    write_wav(&format!("eval-audio/{tag}_2_deepfilternet_only.wav"), &out_df);
 
     let ref_energy = energy(&ref_df);
     let d = crate::dsp::DF_DELAY + crate::dsp::keyboard_delay(hop);
-    for (duck, sens) in [(18.0f32, 0.3f32), (18.0, 0.5), (18.0, 0.7), (18.0, 0.9)] {
-        let ratio = crate::dsp::ratio_from_sensitivity(sens);
-        let (ref_kb, _, _, false_det) = run(speech, Some((duck, ratio)));
-        let (out_kb, _, _, found) = run(&noisy, Some((duck, ratio)));
+    for (duck, sens) in [(18.0f32, 0.0f32), (18.0, 0.5), (24.0, 0.5), (18.0, 0.8)] {
+        let onset = crate::dsp::onset_from_sensitivity(sens);
+        let (ref_kb, _, _, false_det) = run(speech, Some((duck, onset)));
+        let (out_kb, _, _, found) = run(&noisy, Some((duck, onset)));
         let l = click_levels(&out_kb, &ref_kb, &clicks, &pos, d, &is_speech);
         let kd = crate::dsp::keyboard_delay(hop);
         let kept = energy(&ref_kb[kd..]) / ref_energy;
@@ -198,7 +208,7 @@ fn eval_keyboard_clicks_on_real_speech() {
             l[0], l[1], l[2], l[3], found, false_det, kept * 100.0
         );
         if (sens - 0.5).abs() < 1e-3 {
-            write_wav("eval-audio/3_keyboard_mode.wav", &out_kb);
+            write_wav(&format!("eval-audio/{tag}_3_keyboard_mode.wav"), &out_kb);
         }
         assert!(kept > 0.85, "keyboard mode removed too much speech: {kept}");
     }
@@ -250,10 +260,10 @@ fn eval_detector_grid() {
         let _ = name;
         let _ = base;
     }
-    for &fc in &[2500.0f32, 4000.0, 6000.0] {
-        for &ratio in &[6.0f32, 12.0, 24.0, 48.0] {
-            for &onset in &[1.0f32, 4.0, 10.0, 25.0] {
-                for &decay in &[0.15f32, 0.3] {
+    for &fc in &[5000.0f32, 6000.0, 8000.0] {
+        for &ratio in &[3.0f32, 6.0, 12.0] {
+            for &onset in &[6.0f32, 10.0, 16.0, 25.0] {
+                for &decay in &[0.3f32, 0.5] {
                     let p = DetParams { ratio, onset, fc, decay };
                     let mut res = Vec::new();
                     for base in [noisy_speech, &quiet_room[..]] {
