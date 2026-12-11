@@ -289,15 +289,13 @@ fn scenario(label: &str, speech: &[f32], tag: &str, typing: Option<&[f32]>) {
         only_speech: false,
         lf_floor: 0.0,
         ratio,
-        gate_thr: -5.0,
+        gate_thr: 0.0,
     };
     let dflt = k(30.0, crate::dsp::PRE_CUTOFF, 6.0, 10.0);
     let configs = [
         ("gate only", k(0.0, 1000.0, 6.0, 10.0)),
-        ("declick >1k (current default)", dflt),
-        ("default, voice gate opens at 0 dB", Kb { gate_thr: 0.0, ..dflt }),
-        ("default, voice gate opens at +3 dB", Kb { gate_thr: 3.0, ..dflt }),
-        ("default, voice gate opens at +6 dB", Kb { gate_thr: 6.0, ..dflt }),
+        ("keyboard mode (default)", dflt),
+        ("keyboard mode, sensitivity 0", Kb { onset: 25.0, ..dflt }),
     ];
     for (name, k) in configs {
         let (ref_kb, _, _, false_det) = run(speech, Some(k));
@@ -314,7 +312,7 @@ fn scenario(label: &str, speech: &[f32], tag: &str, typing: Option<&[f32]>) {
         );
         let total = db(resid(o, &ideal[..len - sh]) / energy(&clicks));
         println!("{:<44} overall error vs typing energy: {:.1} dB", "", total);
-        if name == "declick >1k (current default)" {
+        if name == "keyboard mode (default)" {
             write_wav(&format!("eval-audio/{tag}_3_keyboard_mode.wav"), &out_kb);
         }
     }
@@ -347,13 +345,12 @@ fn typing_while_silent(t: &[f32], len: usize) {
     };
     let (out_df, _, _, _) = run(&input, None);
     report("DeepFilterNet only", &out_df);
-    let k = |pre_floor: f32, onset: f32| Kb { post_duck: 0.0, onset, pre_floor, cutoff: crate::dsp::PRE_CUTOFF, only_speech: false, lf_floor: 0.0, ratio: 6.0, gate_thr: -5.0 };
+    let k = |pre_floor: f32, onset: f32| Kb { post_duck: 0.0, onset, pre_floor, cutoff: crate::dsp::PRE_CUTOFF, only_speech: false, lf_floor: 0.0, ratio: 6.0, gate_thr: 0.0 };
     for (name, kb) in [
         ("keyboard mode: gate only", k(0.0, 10.0)),
-        ("keyboard mode: gate + declick", k(30.0, 10.0)),
+        ("old default (gate opened at -5 dB)", Kb { gate_thr: -5.0, ..k(30.0, 10.0) }),
+        ("keyboard mode (default)", k(30.0, 10.0)),
         ("keyboard mode: gate + crisp declick", k(30.0, 25.0)),
-        ("keyboard mode default, gate opens at 0 dB", Kb { gate_thr: 0.0, ..k(30.0, 10.0) }),
-        ("keyboard mode default, gate opens at +3 dB", Kb { gate_thr: 3.0, ..k(30.0, 10.0) }),
     ] {
         let (o, _, _, _) = run(&input, Some(kb));
         report(name, &o);

@@ -20,6 +20,9 @@ use engine::{Engine, Shared};
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 struct Settings {
+    /// Settings format version (for migrating old defaults).
+    #[serde(default)]
+    version: u32,
     input: Option<String>,
     output: Option<String>,
     enabled: bool,
@@ -44,12 +47,13 @@ struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            version: SETTINGS_VERSION,
             input: None,
             output: None,
             enabled: true,
             strength_db: 100.0,
             gate: false,
-            gate_thresh_db: -5.0,
+            gate_thresh_db: 0.0,
             keyboard_mode: true,
             click_duck_db: 30.0,
             click_sensitivity: 0.5,
@@ -62,6 +66,9 @@ impl Default for Settings {
     }
 }
 
+/// v2: voice gate opens at 0 dB (CI: keystrokes while silent fully blocked, speech unchanged).
+const SETTINGS_VERSION: u32 = 2;
+
 fn settings_path() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("QuietMic").join("settings.json"))
 }
@@ -73,6 +80,13 @@ fn load_settings() -> Settings {
         .unwrap_or_default();
     if s.output.is_none() {
         s.output = engine::guess_cable_output();
+    }
+    if s.version < 2 {
+        if (s.gate_thresh_db + 5.0).abs() < 1e-3 {
+            s.gate_thresh_db = 0.0; // old default → new default; keep values the user chose
+        }
+        s.version = SETTINGS_VERSION;
+        save_settings(&s);
     }
     s
 }

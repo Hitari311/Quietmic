@@ -85,7 +85,7 @@ impl Shared {
             rec_clean: Mutex::new(Vec::new()),
         };
         st(&s.atten_db, 100.0);
-        st(&s.gate_thresh_db, -5.0);
+        st(&s.gate_thresh_db, 0.0);
         st(&s.volume, 1.0);
         st(&s.click_duck_db, 30.0);
         st(&s.click_onset, crate::dsp::DEFAULT_ONSET);
