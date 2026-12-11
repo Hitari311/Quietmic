@@ -445,7 +445,7 @@ impl ClickGuard {
             split: FirLowPass::new(2000.0, sr),
             gate_gain: 0.0,
             hold: 0,
-            hold_frames: (0.25 / frame_secs).round() as u32,
+            hold_frames: (0.35 / frame_secs).round() as u32,
             spare: vec![0.0; hop],
             clicks_removed: 0,
             clicks_detected: 0,
@@ -500,7 +500,10 @@ impl ClickGuard {
         // 3) gate decision for the oldest frame using all look-ahead frames
         let speechy: Vec<bool> = self.lsnrs.iter().map(|&l| l > thresh_db).collect();
         let sustained = (0..=speechy.len().saturating_sub(MIN_RUN)).any(|j| speechy[j..j + MIN_RUN].iter().all(|&b| b));
-        if sustained {
+        // Hysteresis: once open, faint voice (6 dB below the opening threshold) keeps it open, so
+        // soft syllables and trailing words are never chopped mid-sentence.
+        let sustaining = self.hold > 0 && self.lsnrs.iter().take(2).any(|&l| l > thresh_db - 6.0);
+        if sustained || sustaining {
             self.hold = self.hold_frames;
         } else {
             self.hold = self.hold.saturating_sub(1);
@@ -813,5 +816,23 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0f32, f32::max);
         assert!(diff < 1e-6, "{diff}");
+    }
+
+    #[test]
+    fn soft_syllables_do_not_chop_speech() {
+        let mut g = ClickGuard::with_delay(HOP, 48_000.0, 0);
+        let mut muted_frames = 0;
+        for f in 0..200 {
+            let mut b = vec![0f32; HOP];
+            voice(f * HOP, &mut b);
+            // loud speech, with long soft stretches (lsnr between thresh-6 and thresh)
+            let lsnr = if f < 20 || (f / 40) % 2 == 0 { 15.0 } else { -8.0 };
+            let raw = b.clone();
+            g.process(&mut b, &raw, lsnr, -5.0, 0.0, DEFAULT_ONSET);
+            if f > 30 && energy(&b) < 0.5 * energy(&raw) {
+                muted_frames += 1;
+            }
+        }
+        assert_eq!(muted_frames, 0, "gate chopped soft speech");
     }
 }
