@@ -874,6 +874,10 @@ fn host_loop(rx: std::sync::mpsc::Receiver<HostCmd>, shared: Arc<Shared>) {
     let mut cfg: Option<RunConfig> = None;
     let mut retry_at: Option<Instant> = None;
     let mut tick: u32 = 0;
+    let mut logged_glitches = 0u64;
+    // Option instead of `now - 10 min`: that subtraction can panic right after Windows boots.
+    let mut last_glitch_log: Option<Instant> = None;
+    let mut last_load_log: Option<Instant> = None;
 
     let try_start = |cfg: &RunConfig, engine: &mut Option<Engine>, retry_at: &mut Option<Instant>| {
         *engine = None;
@@ -941,6 +945,22 @@ fn host_loop(rx: std::sync::mpsc::Receiver<HostCmd>, shared: Arc<Shared>) {
                 let c = c.clone();
                 try_start(&c, &mut engine, &mut retry_at);
             }
+        }
+        // Diagnostics for the log: audio glitches and CPU overload (rate-limited).
+        let g = shared.glitches();
+        if g > logged_glitches && last_glitch_log.map_or(true, |t| t.elapsed() >= Duration::from_secs(10)) {
+            crate::platform::log(&format!(
+                "audio glitches: {g} total (+{}) — underruns {}, drops {}",
+                g - logged_glitches,
+                shared.underruns.load(Ordering::Relaxed),
+                shared.drops.load(Ordering::Relaxed)
+            ));
+            logged_glitches = g;
+            last_glitch_log = Some(Instant::now());
+        }
+        if engine.is_some() && shared.load() > 0.8 && last_load_log.map_or(true, |t| t.elapsed() >= Duration::from_secs(300)) {
+            crate::platform::log(&format!("CPU overload: processing uses {:.0}% of real time", shared.load() * 100.0));
+            last_load_log = Some(Instant::now());
         }
         shared.running.store(engine.is_some(), Ordering::Relaxed);
         shared.retrying.store(engine.is_none() && retry_at.is_some(), Ordering::Relaxed);
