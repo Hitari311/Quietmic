@@ -56,7 +56,7 @@ impl Default for Settings {
             gate_thresh_db: 0.0,
             keyboard_mode: true,
             click_duck_db: 30.0,
-            click_sensitivity: 0.5,
+            click_sensitivity: 0.0,
             volume_db: 0.0,
             monitor: false,
             monitor_device: None,
@@ -67,7 +67,8 @@ impl Default for Settings {
 }
 
 /// v2: voice gate opens at 0 dB (CI: keystrokes while silent fully blocked, speech unchanged).
-const SETTINGS_VERSION: u32 = 2;
+/// v3: click sensitivity 0 (only crisp clicks; CI: zero false hits on speech).
+const SETTINGS_VERSION: u32 = 3;
 
 fn settings_path() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("QuietMic").join("settings.json"))
@@ -85,6 +86,13 @@ fn load_settings() -> Settings {
         if (s.gate_thresh_db + 5.0).abs() < 1e-3 {
             s.gate_thresh_db = 0.0; // old default → new default; keep values the user chose
         }
+    }
+    if s.version < 3 {
+        if (s.click_sensitivity - 0.5).abs() < 1e-3 {
+            s.click_sensitivity = 0.0;
+        }
+    }
+    if s.version < SETTINGS_VERSION {
         s.version = SETTINGS_VERSION;
         save_settings(&s);
     }

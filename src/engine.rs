@@ -91,7 +91,7 @@ impl Shared {
         st(&s.gate_thresh_db, 0.0);
         st(&s.volume, 1.0);
         st(&s.click_duck_db, 30.0);
-        st(&s.click_onset, crate::dsp::DEFAULT_ONSET);
+        st(&s.click_onset, crate::dsp::onset_from_sensitivity(0.0));
         Arc::new(s)
     }
     pub fn set_atten_db(&self, v: f32) {

@@ -294,8 +294,8 @@ fn scenario(label: &str, speech: &[f32], tag: &str, typing: Option<&[f32]>) {
     let dflt = k(30.0, crate::dsp::PRE_CUTOFF, 6.0, 10.0);
     let configs = [
         ("gate only", k(0.0, 1000.0, 6.0, 10.0)),
-        ("keyboard mode (default)", dflt),
-        ("keyboard mode, sensitivity 0", Kb { onset: 25.0, ..dflt }),
+        ("keyboard mode, sensitivity 0.5 (old default)", dflt),
+        ("keyboard mode (default, sensitivity 0)", Kb { onset: 25.0, ..dflt }),
     ];
     for (name, k) in configs {
         let (ref_kb, _, _, false_det) = run(speech, Some(k));
@@ -312,7 +312,7 @@ fn scenario(label: &str, speech: &[f32], tag: &str, typing: Option<&[f32]>) {
         );
         let total = db(resid(o, &ideal[..len - sh]) / energy(&clicks));
         println!("{:<44} overall error vs typing energy: {:.1} dB", "", total);
-        if name == "keyboard mode (default)" {
+        if name.starts_with("keyboard mode (default") {
             write_wav(&format!("eval-audio/{tag}_3_keyboard_mode.wav"), &out_kb);
         }
     }
