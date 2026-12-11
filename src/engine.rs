@@ -247,6 +247,9 @@ pub struct Engine {
     _out_stream: Stream,
     _mon_stream: Option<Stream>,
     pub info: String,
+    /// Names of the devices actually opened (to notice Windows default-device changes).
+    pub in_name: String,
+    pub mon_name: Option<String>,
 }
 
 impl Drop for Engine {
@@ -382,7 +385,10 @@ impl Engine {
         if let Some(w) = mon_warning {
             info.push_str(&w);
         }
+        let mon_name = mon.as_ref().and_then(|m| m.dev.name().ok());
         Ok(Self {
+            in_name,
+            mon_name,
             running,
             worker: Some(worker),
             _in_stream: in_stream,
@@ -390,6 +396,26 @@ impl Engine {
             _mon_stream: mon_stream,
             info,
         })
+    }
+
+    /// True if a device chosen as "system default" is no longer the Windows default.
+    fn default_changed(&self, cfg: &RunConfig) -> bool {
+        let host = cpal::default_host();
+        if cfg.input.is_none() {
+            if let Some(n) = host.default_input_device().and_then(|d| d.name().ok()) {
+                if n != self.in_name {
+                    return true;
+                }
+            }
+        }
+        if cfg.monitor.as_deref() == Some("") {
+            if let Some(n) = host.default_output_device().and_then(|d| d.name().ok()) {
+                if Some(&n) != self.mon_name.as_ref() && !is_virtual_cable(&n) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// False once the DSP thread has exited (model failed to load, etc.).
@@ -813,6 +839,7 @@ fn host_loop(rx: std::sync::mpsc::Receiver<HostCmd>, shared: Arc<Shared>) {
     let mut engine: Option<Engine> = None;
     let mut cfg: Option<RunConfig> = None;
     let mut retry_at: Option<Instant> = None;
+    let mut tick: u32 = 0;
 
     let try_start = |cfg: &RunConfig, engine: &mut Option<Engine>, retry_at: &mut Option<Instant>| {
         *engine = None;
@@ -856,6 +883,12 @@ fn host_loop(rx: std::sync::mpsc::Receiver<HostCmd>, shared: Arc<Shared>) {
                 Some(e) => !e.is_alive() || shared.device_error.load(Ordering::Relaxed),
                 None => false,
             };
+            tick = tick.wrapping_add(1);
+            // Every ~2 s: follow Windows default-device changes for "System default" choices.
+            if !dead && tick % 8 == 0 && engine.as_ref().map_or(false, |e| e.default_changed(c)) {
+                let c = c.clone();
+                try_start(&c, &mut engine, &mut retry_at);
+            }
             if dead {
                 let st = shared.status();
                 engine = None;
