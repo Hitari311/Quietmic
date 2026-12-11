@@ -265,6 +265,7 @@ pub struct ClickGuard {
     hold_frames: u32,
     spare: Vec<f32>,
     pub clicks_removed: u64,
+    pub clicks_detected: u64,
 }
 
 pub const LOOKAHEAD: usize = 3;
@@ -314,6 +315,7 @@ impl ClickGuard {
             hold_frames: (0.25 / frame_secs).round() as u32,
             spare: vec![0.0; hop],
             clicks_removed: 0,
+            clicks_detected: 0,
         };
         g.reset();
         g
@@ -351,6 +353,7 @@ impl ClickGuard {
         for c in self.clicks.iter_mut().skip(before) {
             *c += self.model_delay;
         }
+        self.clicks_detected += (self.clicks.len() - before) as u64;
 
         // 2) queue the model output (look-ahead)
         let mut incoming = std::mem::take(&mut self.spare);

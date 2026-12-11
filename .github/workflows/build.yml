@@ -24,6 +24,14 @@ jobs:
         run: |
           curl -sfL -o noisy.wav https://raw.githubusercontent.com/Rikorose/DeepFilterNet/main/assets/noisy_snr0.wav
           QUIETMIC_EVAL_WAV="$PWD/noisy.wav" cargo test --release eval -- --ignored --nocapture
+      - name: Upload evaluation audio (listen to before/after)
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: QuietMic-eval-audio
+          path: eval-audio/*.wav
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         with:
           name: QuietMic-windows

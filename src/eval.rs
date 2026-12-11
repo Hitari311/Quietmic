@@ -66,7 +66,7 @@ fn make_clicks(len: usize, amp: f32) -> (Vec<f32>, Vec<usize>) {
 
 /// Runs the real-time pipeline exactly like the app does (10 ms hops).
 /// Returns output, per-frame lsnr, real-time factor.
-fn run(input: &[f32], keyboard: Option<(f32, f32)>) -> (Vec<f32>, Vec<f32>, f32) {
+fn run(input: &[f32], keyboard: Option<(f32, f32)>) -> (Vec<f32>, Vec<f32>, f32, u64) {
     let rp = RuntimeParams::default_with_ch(1).with_atten_lim(100.0);
     let mut df = DfTract::new(DfParams::default(), &rp).unwrap();
     let hop = df.hop_size;
@@ -89,7 +89,7 @@ fn run(input: &[f32], keyboard: Option<(f32, f32)>) -> (Vec<f32>, Vec<f32>, f32)
         out.extend_from_slice(&enh);
     }
     let rtf = t0.elapsed().as_secs_f32() / (input.len() as f32 / SR as f32);
-    (out, lsnrs, rtf)
+    (out, lsnrs, rtf, guard.clicks_detected)
 }
 
 fn energy(x: &[f32]) -> f64 {
@@ -104,24 +104,55 @@ fn resid(a: &[f32], b: &[f32]) -> f64 {
     a.iter().zip(b).map(|(x, y)| ((x - y) as f64).powi(2)).sum()
 }
 
-/// Click leftovers (dB re. the clicks themselves), split into during-speech / in-pauses.
-fn click_levels(out: &[f32], reference: &[f32], clicks: &[f32], pos: &[usize], delay: usize, is_speech: &dyn Fn(usize) -> bool) -> (f64, f64) {
-    let len = out.len();
-    let (mut rs, mut cs, mut rp, mut cp) = (0f64, 0f64, 0f64, 0f64);
+fn highpass2(x: &[f32]) -> Vec<f32> {
+    let mut a = crate::dsp::HighPass::new(2000.0, SR as f32);
+    let mut b = crate::dsp::HighPass::new(2000.0, SR as f32);
+    x.iter().map(|&v| b.tick(a.tick(v))).collect()
+}
+
+/// Click leftovers (dB re. the clicks themselves) during speech / in pauses, full-band and
+/// high band only (> 2 kHz, where the click itself lives).
+fn click_levels(
+    out: &[f32],
+    reference: &[f32],
+    clicks: &[f32],
+    pos: &[usize],
+    delay: usize,
+    is_speech: &dyn Fn(usize) -> bool,
+) -> [f64; 4] {
+    let len = out.len().min(reference.len());
+    let diff: Vec<f32> = out[..len].iter().zip(&reference[..len]).map(|(a, b)| a - b).collect();
+    let diff_hf = highpass2(&diff);
+    let clicks_hf = highpass2(clicks);
+    let mut acc = [0f64; 8]; // full-sp, ce-sp, full-pa, ce-pa, hf-sp, hce-sp, hf-pa, hce-pa
     for &p in pos {
         let a = (p + delay).saturating_sub(240).min(len);
         let b = (p + delay + 960).min(len);
-        let re = resid(&out[a..b], &reference[a..b]);
         let ce = energy(&clicks[p..(p + 480).min(clicks.len())]);
-        if is_speech(p) {
-            rs += re;
-            cs += ce;
-        } else {
-            rp += re;
-            cp += ce;
-        }
+        let hce = energy(&clicks_hf[p..(p + 480).min(clicks.len())]);
+        let (re, hre) = (energy(&diff[a..b]), energy(&diff_hf[a..b]));
+        let o = if is_speech(p) { 0 } else { 2 };
+        acc[o] += re;
+        acc[o + 1] += ce;
+        acc[4 + o] += hre;
+        acc[4 + o + 1] += hce;
     }
-    (db(rs / cs.max(1e-20)), db(rp / cp.max(1e-20)))
+    [
+        db(acc[0] / acc[1].max(1e-20)),
+        db(acc[2] / acc[3].max(1e-20)),
+        db(acc[4] / acc[5].max(1e-20)),
+        db(acc[6] / acc[7].max(1e-20)),
+    ]
+}
+
+fn write_wav(path: &str, x: &[f32]) {
+    let spec = hound::WavSpec { channels: 1, sample_rate: SR as u32, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+    if let Ok(mut w) = hound::WavWriter::create(path, spec) {
+        for &v in x {
+            let _ = w.write_sample((v.clamp(-1.0, 1.0) * 32767.0) as i16);
+        }
+        let _ = w.finalize();
+    }
 }
 
 #[test]
@@ -137,35 +168,38 @@ fn eval_keyboard_clicks_on_real_speech() {
     let noisy: Vec<f32> = speech.iter().zip(&clicks).map(|(a, b)| a + b).collect();
 
     println!("\n=== QuietMic evaluation: {} s of real speech, {} clicks ===", len / SR, pos.len());
-    let (ref_df, lsnr_ref, rtf) = run(speech, None);
-    let (out_df, _, _) = run(&noisy, None);
+    let (ref_df, lsnr_ref, rtf, _) = run(speech, None);
+    let (out_df, _, _, _) = run(&noisy, None);
     println!("DeepFilterNet real-time factor: {:.3} ({:.1}% of one core)", rtf, rtf * 100.0);
     let is_speech = |p: usize| lsnr_ref.get(p / hop).map(|&l| l > 0.0).unwrap_or(false);
     let in_speech = pos.iter().filter(|&&p| is_speech(p)).count();
     println!("clicks during speech: {in_speech}, in pauses: {}", pos.len() - in_speech);
-    println!("{:<40} {:>14} {:>12} {:>12}", "configuration", "during speech", "in pauses", "speech kept");
-    let (s, p) = click_levels(&out_df, &ref_df, &clicks, &pos, crate::dsp::DF_DELAY, &is_speech);
-    println!("{:<40} {:>11.1} dB {:>9.1} dB {:>11}", "DeepFilterNet only", s, p, "100%");
+    println!("leftover click energy vs. original click (lower is better):");
+    println!("{:<38} {:>9} {:>9} {:>9} {:>9} {:>7} {:>7} {:>8}", "configuration", "sp full", "pa full", "sp >2k", "pa >2k", "found", "false", "kept");
+    let l = click_levels(&out_df, &ref_df, &clicks, &pos, crate::dsp::DF_DELAY, &is_speech);
+    println!("{:<38} {:>6.1} dB {:>6.1} dB {:>6.1} dB {:>6.1} dB {:>7} {:>7} {:>8}", "DeepFilterNet only", l[0], l[1], l[2], l[3], "-", "-", "100%");
+
+    let _ = std::fs::create_dir_all("eval-audio");
+    write_wav("eval-audio/1_input_with_clicks.wav", &noisy);
+    write_wav("eval-audio/2_deepfilternet_only.wav", &out_df);
 
     let ref_energy = energy(&ref_df);
     let d = crate::dsp::DF_DELAY + crate::dsp::keyboard_delay(hop);
-    for (duck, sens) in [(12.0f32, 0.5f32), (18.0, 0.5), (18.0, 0.3), (18.0, 0.7), (24.0, 0.5)] {
+    for (duck, sens) in [(18.0f32, 0.3f32), (18.0, 0.5), (18.0, 0.7), (18.0, 0.9)] {
         let ratio = crate::dsp::ratio_from_sensitivity(sens);
-        let (ref_kb, _, _) = run(speech, Some((duck, ratio)));
-        let (out_kb, _, _) = run(&noisy, Some((duck, ratio)));
-        let (s, p) = click_levels(&out_kb, &ref_kb, &clicks, &pos, d, &is_speech);
-        // How much the guard alters click-free speech (false detections + gate).
+        let (ref_kb, _, _, false_det) = run(speech, Some((duck, ratio)));
+        let (out_kb, _, _, found) = run(&noisy, Some((duck, ratio)));
+        let l = click_levels(&out_kb, &ref_kb, &clicks, &pos, d, &is_speech);
         let kd = crate::dsp::keyboard_delay(hop);
         let kept = energy(&ref_kb[kd..]) / ref_energy;
-        let distortion = db(resid(&ref_kb[kd..], &ref_df[..len - kd]) / ref_energy);
         println!(
-            "{:<40} {:>11.1} dB {:>9.1} dB {:>10.1}%   (change to clean speech {:.1} dB)",
-            format!("keyboard mode, remove {duck} dB, sens {sens}"),
-            s,
-            p,
-            kept * 100.0,
-            distortion
+            "{:<38} {:>6.1} dB {:>6.1} dB {:>6.1} dB {:>6.1} dB {:>7} {:>7} {:>7.1}%",
+            format!("keyboard mode, -{duck} dB, sens {sens}"),
+            l[0], l[1], l[2], l[3], found, false_det, kept * 100.0
         );
+        if (sens - 0.5).abs() < 1e-3 {
+            write_wav("eval-audio/3_keyboard_mode.wav", &out_kb);
+        }
         assert!(kept > 0.85, "keyboard mode removed too much speech: {kept}");
     }
     assert!(rtf < 1.0, "not real-time on this machine");
