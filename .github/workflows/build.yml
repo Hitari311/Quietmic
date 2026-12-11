@@ -18,6 +18,12 @@ jobs:
         run: cargo test --release
       - name: Build
         run: cargo build --release
+      - name: Evaluate on real speech with keyboard clicks
+        continue-on-error: true
+        shell: bash
+        run: |
+          curl -sfL -o noisy.wav https://raw.githubusercontent.com/Rikorose/DeepFilterNet/main/assets/noisy_snr0.wav
+          QUIETMIC_EVAL_WAV="$PWD/noisy.wav" cargo test --release eval -- --ignored --nocapture
       - uses: actions/upload-artifact@v4
         with:
           name: QuietMic-windows

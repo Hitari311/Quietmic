@@ -2,6 +2,8 @@
 
 mod dsp;
 mod engine;
+#[cfg(test)]
+mod eval;
 mod platform;
 mod resample;
 
