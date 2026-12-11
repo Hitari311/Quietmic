@@ -13,8 +13,9 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 use crate::engine::Shared;
 
 pub struct Tray {
-    _icon: TrayIcon,
+    icon: TrayIcon,
     toggle: CheckMenuItem,
+    shown_on: std::cell::Cell<bool>,
 }
 
 impl Tray {
@@ -25,10 +26,11 @@ impl Tray {
         let quit = MenuItem::new("Quit QuietMic", true, None);
         menu.append_items(&[&show, &toggle, &PredefinedMenuItem::separator(), &quit]).ok()?;
 
+        let on = shared.enabled.load(Ordering::Relaxed);
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_tooltip("QuietMic — AI noise suppression")
-            .with_icon(make_icon(true)?)
+            .with_icon(make_icon(on)?)
             .build()
             .ok()?;
 
@@ -45,12 +47,21 @@ impl Tray {
                 std::process::exit(0);
             }
         }));
-        Some(Self { _icon: icon, toggle })
+        Some(Self { icon, toggle, shown_on: std::cell::Cell::new(on) })
     }
 
     /// Keep the tray checkbox in sync when suppression is toggled from the window.
     pub fn set_enabled(&self, on: bool) {
         self.toggle.set_checked(on);
+        if self.shown_on.get() != on {
+            self.shown_on.set(on);
+            let _ = self.icon.set_icon(make_icon(on));
+            let _ = self.icon.set_tooltip(Some(if on {
+                "QuietMic — noise suppression ON"
+            } else {
+                "QuietMic — noise suppression OFF"
+            }));
+        }
     }
 }
 

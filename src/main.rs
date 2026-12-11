@@ -307,6 +307,10 @@ impl eframe::App for App {
             self.s.enabled = shared_on;
             save_settings(&self.s);
         }
+        #[cfg(windows)]
+        if let Some(t) = &self.tray {
+            t.set_enabled(self.s.enabled);
+        }
         // Closing the window hides it to the tray; the mic keeps working in Discord/Telegram.
         #[cfg(windows)]
         if self.s.close_to_tray && self.tray.is_some() && ctx.input(|i| i.viewport().close_requested()) {

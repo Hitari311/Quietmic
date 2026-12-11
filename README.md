@@ -38,7 +38,13 @@ Real mic ──► QuietMic (DeepFilterNet3 → voice gate → volume/limiter) �
 | Full silence between words | (when keyboard mode is off) hard-mutes when the model hears no speech |
 | Voice sensitivity | Lower opens for quieter voices; raise if noise still slips through |
 | Hear myself | Plays the cleaned voice to your headphones for testing |
-| Startup | Auto-turn-on, and open with Windows (minimized) |
+| 🎙 Test your voice | Record 6 s, play original vs. cleaned in your headphones, save both as WAVs |
+| Startup & reset | Auto-turn-on, open with Windows (in the tray), close-to-tray, reset to recommended settings |
+
+**Tray:** closing the window keeps QuietMic running in the system tray (like Krisp), so Discord /
+Telegram keep getting your clean voice. Right-click the tray icon to show the window, toggle noise
+suppression, or quit. The audio engine runs on its own background thread, so auto-reconnect keeps
+working while the window is hidden.
 
 QuietMic reconnects by itself if a device is unplugged or Windows changes its format, and keeps
 retrying at login until your audio devices appear. Only one copy can run at a time.
