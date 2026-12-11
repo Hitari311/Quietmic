@@ -39,38 +39,57 @@ impl Gate {
     }
 }
 
-/// Output volume with a peak limiter so boosted voices never clip in Discord.
+/// Output volume with a smooth peak limiter so boosted/loud voices never clip in Discord.
+/// Gain changes sample-by-sample: it ramps down over ~1 ms *before* a peak (look-ahead inside
+/// the frame) and recovers over ~0.3 s, so there are no 10 ms gain steps ("zipper" crackle).
 pub struct Limiter {
     gain: f32,
+    req: Vec<f32>,
 }
 
 pub const CEILING: f32 = 0.89; // about -1 dBFS
+const ATTACK_STEP: f32 = 1.0 / 48.0; // full gain swing in 1 ms
+const RELEASE: f32 = 1.0 / (0.3 * 48_000.0);
 
 impl Limiter {
     pub fn new() -> Self {
-        Self { gain: 1.0 }
+        Self { gain: 1.0, req: Vec::new() }
     }
 
     pub fn process(&mut self, buf: &mut [f32], volume: f32) {
+        // Fast path: nothing near the ceiling and gain fully recovered.
         let pk = buf.iter().fold(0f32, |m, s| m.max(s.abs())) * volume;
-        let target = if pk > CEILING { CEILING / pk } else { 1.0 };
-        let g0 = self.gain;
-        let g1 = if target < g0 {
-            // Attack: apply the reduction to the whole frame (no look-ahead → no overshoot).
-            for s in buf.iter_mut() {
-                *s *= volume * target;
+        if pk <= CEILING && self.gain >= 1.0 {
+            if volume != 1.0 {
+                for s in buf.iter_mut() {
+                    *s *= volume;
+                }
             }
-            self.gain = target;
             return;
-        } else {
-            (g0 + (1.0 - g0) * 0.02).min(target) // ~0.5 s release
-        };
-        let n = buf.len().max(1) as f32;
-        for (i, s) in buf.iter_mut().enumerate() {
-            let g = g0 + (g1 - g0) * (i as f32 / n);
+        }
+        // Required gain per sample, then a backward pass so the gain starts falling ahead of
+        // each peak instead of jumping at it.
+        self.req.clear();
+        self.req.extend(buf.iter().map(|&x| {
+            let a = x.abs() * volume;
+            if a > CEILING { CEILING / a } else { 1.0 }
+        }));
+        for i in (0..self.req.len().saturating_sub(1)).rev() {
+            let next = self.req[i + 1] + ATTACK_STEP;
+            if next < self.req[i] {
+                self.req[i] = next;
+            }
+        }
+        let mut g = self.gain;
+        for (s, &r) in buf.iter_mut().zip(self.req.iter()) {
+            if r < g {
+                g = r; // already ramped by the backward pass (or a peak right at the frame start)
+            } else {
+                g = (g + RELEASE).min(r).min(1.0);
+            }
             *s = (*s * volume * g).clamp(-1.0, 1.0);
         }
-        self.gain = g1;
+        self.gain = g;
     }
 }
 
@@ -834,5 +853,33 @@ mod tests {
             }
         }
         assert_eq!(muted_frames, 0, "gate chopped soft speech");
+    }
+
+    #[test]
+    fn limiter_gain_is_smooth() {
+        // A loud voice-like signal at +6 dB volume: the gain must not jump between samples.
+        let mut l = Limiter::new();
+        let mut max_step = 0f32;
+        let mut prev_g = 1.0f32;
+        for f in 0..300 {
+            // smoothly varying loudness, like syllables
+            let orig: Vec<f32> = (0..480)
+                .map(|i| {
+                    let n = (f * 480 + i) as f32;
+                    let amp = 0.3 + 0.6 * (n * 0.21 / 480.0).sin().abs();
+                    amp * (n * 0.06).sin()
+                })
+                .collect();
+            let mut b = orig.clone();
+            l.process(&mut b, 2.0);
+            for (o, x) in b.iter().zip(&orig) {
+                if x.abs() > 0.05 {
+                    let g = o / (x * 2.0);
+                    max_step = max_step.max((g - prev_g).abs());
+                    prev_g = g;
+                }
+            }
+        }
+        assert!(max_step < 0.05, "gain jumped by {max_step} between samples");
     }
 }
