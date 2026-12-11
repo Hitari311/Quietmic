@@ -399,10 +399,12 @@ impl eframe::App for App {
                 let status = self.shared.status();
                 let load = self.shared.load();
                 ui.label(format!(
-                    "Status: {status}   ·   voice SNR {:.0} dB   ·   CPU {:.0}% of a core",
+                    "Status: {status}   ·   voice SNR {:.0} dB   ·   CPU {:.0}% of a core   ·   glitches {}",
                     self.shared.lsnr().clamp(-15.0, 40.0),
-                    load * 100.0
-                ));
+                    load * 100.0,
+                    self.shared.glitches()
+                ))
+                .on_hover_text("Glitches = moments the audio buffer ran dry or overflowed. If this keeps rising while you talk, your voice may sound choppy or robotic: close heavy apps, and set mic and CABLE to 48 kHz in Windows Sound settings.");
                 if self.engine.is_some() && load > 0.8 {
                     ui.colored_label(
                         egui::Color32::LIGHT_RED,

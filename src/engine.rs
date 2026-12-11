@@ -17,9 +17,11 @@ use ndarray::{ArrayView2, ArrayViewMut2};
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::dsp::{ClickGuard, Gate, Limiter, PreDeclick};
-use crate::resample::Resampler;
+use crate::resample::{DriftControl, Resampler};
 
 const MODEL_SR: u32 = 48_000;
+/// Audio kept queued for each output device; drift control holds the buffer here.
+const TARGET_QUEUE_MS: f64 = 30.0;
 
 fn st(a: &AtomicU32, v: f32) {
     a.store(v.to_bits(), Ordering::Relaxed)
@@ -44,6 +46,8 @@ pub struct Shared {
     load: AtomicU32,
     gate_open: AtomicBool,
     pub underruns: AtomicU64,
+    /// Audio thrown away because the queue grew far too large (should stay 0).
+    pub drops: AtomicU64,
     pub model_ready: AtomicBool,
     /// Set by audio error callbacks (device unplugged, format changed...). GUI restarts the engine.
     pub device_error: AtomicBool,
@@ -67,6 +71,7 @@ impl Shared {
             load: AtomicU32::new(0),
             gate_open: AtomicBool::new(true),
             underruns: AtomicU64::new(0),
+            drops: AtomicU64::new(0),
             model_ready: AtomicBool::new(false),
             device_error: AtomicBool::new(false),
             status: Mutex::new(String::from("Stopped")),
@@ -117,6 +122,10 @@ impl Shared {
     }
     pub fn status(&self) -> String {
         self.status.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+    /// Audible glitches since start (buffer ran dry or overflowed).
+    pub fn glitches(&self) -> u64 {
+        self.underruns.load(Ordering::Relaxed) + self.drops.load(Ordering::Relaxed)
     }
     fn reset_meters(&self) {
         st(&self.in_peak, 0.0);
@@ -380,9 +389,10 @@ where
 
 fn build_output_any(o: &OutSide, cons: Consumer<f32>, main: bool, shared: Arc<Shared>) -> Result<Stream> {
     let rate = o.cfg.sample_rate.0 as usize;
-    // Keep at most ~30 ms queued for the device; never let latency creep up.
-    let max_queue = rate * 30 / 1000;
-    let prebuffer = rate * 10 / 1000;
+    // Normal level is held near TARGET_QUEUE_MS by drift control in the DSP thread (no audio is
+    // ever cut for that). Only if something goes badly wrong (a stall) do we drop audio.
+    let max_queue = rate * 200 / 1000;
+    let prebuffer = rate * (TARGET_QUEUE_MS as usize) / 2 / 1000;
     match o.sup.sample_format() {
         SampleFormat::F32 => build_output::<f32>(&o.dev, &o.cfg, cons, prebuffer, max_queue, main, shared),
         SampleFormat::I16 => build_output::<i16>(&o.dev, &o.cfg, cons, prebuffer, max_queue, main, shared),
@@ -413,9 +423,12 @@ where
             let queued = cons.slots();
             let needed = data.len() / ch;
             if queued > max_queue + needed {
-                // Drop the oldest audio so latency stays bounded.
-                if let Ok(c) = cons.read_chunk(queued - max_queue) {
+                // Emergency only (e.g. after a long stall): drop back to the normal level.
+                if let Ok(c) = cons.read_chunk(queued - max_queue / 6) {
                     c.commit_all();
+                }
+                if main {
+                    shared.drops.fetch_add(1, Ordering::Relaxed);
                 }
             }
             if !primed && cons.slots() >= prebuffer {
@@ -485,6 +498,13 @@ fn dsp_loop(
     let mut rs_in = Resampler::new(in_rate, MODEL_SR);
     let mut rs_out = Resampler::new(MODEL_SR, out_rate);
     let mut rs_mon = Resampler::new(MODEL_SR, mon_rate);
+    // The mic and the cable have independent clocks: nudge the output ratio instead of
+    // dropping/inserting audio, which is what made voices sound "robotic".
+    let mut drift_out = DriftControl::new(TARGET_QUEUE_MS, out_rate);
+    let mut drift_mon = DriftControl::new(TARGET_QUEUE_MS, mon_rate);
+    // Ring capacities as created in Engine::start (1 s each).
+    let out_cap = out_rate as usize;
+    let mon_cap = mon_rate as usize;
     let mut raw: Vec<f32> = Vec::with_capacity(8192);
     let mut pending: Vec<f32> = Vec::with_capacity(8192);
     let mut enhanced = vec![0f32; hop];
@@ -588,9 +608,11 @@ fn dsp_loop(
 
         push_all(&mut out_prod, &out_buf);
         out_buf.clear();
+        rs_out.set_scale(drift_out.update(out_cap - out_prod.slots()));
         if let Some(p) = mon_prod.as_mut() {
             push_all(p, &mon_buf);
             mon_buf.clear();
+            rs_mon.set_scale(drift_mon.update(mon_cap - p.slots()));
         }
     }
     shared.set_status("Stopped");
