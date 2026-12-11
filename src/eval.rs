@@ -216,6 +216,9 @@ fn eval_keyboard_clicks_on_real_speech() {
             }
             if t.len() > SR {
                 scenario(label, &quiet_room, tag, Some(&t));
+                if tag == "human" {
+                    typing_while_silent(&t, quiet_room.len());
+                }
             }
         }
     }
@@ -317,4 +320,60 @@ fn scenario(label: &str, speech: &[f32], tag: &str, typing: Option<&[f32]>) {
         }
     }
     assert!(rtf < 1.0, "not real-time on this machine");
+}
+
+
+/// The most common Discord case: typing while NOT talking. Ideal output is silence.
+fn typing_while_silent(t: &[f32], len: usize) {
+    let len = len / 480 * 480;
+    let mut rng = Lcg(9);
+    let (typing, pos) = real_typing(t, len, 0.3);
+    let input: Vec<f32> = typing.iter().map(|&v| v + 0.002 * rng.next()).collect();
+    let te = energy(&typing);
+    println!("\n--- scenario: typing while silent ({} keystrokes, ideal = silence) ---", pos.len());
+    println!("{:<44} {:>12} {:>16} {:>16}", "configuration", "leak energy", "audible frames", "loudest frame");
+    let report = |name: &str, out: &[f32]| {
+        let e = energy(out);
+        let frames: Vec<f32> = out.chunks(480).map(|f| f.iter().fold(0f32, |m, v| m.max(v.abs()))).collect();
+        let audible = frames.iter().filter(|&&p| p > 0.003).count(); // > -50 dBFS
+        let loudest = frames.iter().fold(0f32, |m, &p| m.max(p));
+        println!(
+            "{:<44} {:>9.1} dB {:>9} of {:<4} {:>11.1} dBFS",
+            name,
+            db(e / te),
+            audible,
+            frames.len(),
+            20.0 * (loudest.max(1e-9) as f64).log10()
+        );
+    };
+    let (out_df, _, _, _) = run(&input, None);
+    report("DeepFilterNet only", &out_df);
+    let k = |pre_floor: f32, onset: f32| Kb { post_duck: 0.0, onset, pre_floor, cutoff: crate::dsp::PRE_CUTOFF, only_speech: false, lf_floor: 0.0, ratio: 6.0 };
+    for (name, kb) in [
+        ("keyboard mode: gate only", k(0.0, 10.0)),
+        ("keyboard mode: gate + declick", k(30.0, 10.0)),
+        ("keyboard mode: gate + crisp declick", k(30.0, 25.0)),
+    ] {
+        let (o, _, _, _) = run(&input, Some(kb));
+        report(name, &o);
+    }
+    for thr in [0.0f32, 5.0] {
+        // stricter voice threshold
+        let rp = RuntimeParams::default_with_ch(1).with_atten_lim(100.0);
+        let mut df = DfTract::new(DfParams::default(), &rp).unwrap();
+        let mut g = ClickGuard::new(480, SR as f32);
+        let mut enh = vec![0f32; 480];
+        let mut out = Vec::new();
+        for frame in input.chunks_exact(480) {
+            let l = df
+                .process(
+                    ArrayView2::from_shape((1, 480), frame).unwrap(),
+                    ArrayViewMut2::from_shape((1, 480), &mut enh[..]).unwrap(),
+                )
+                .unwrap();
+            g.process(&mut enh, frame, l, thr, 0.0, 10.0);
+            out.extend_from_slice(&enh);
+        }
+        report(&format!("keyboard mode: gate only, voice thresh {thr} dB"), &out);
+    }
 }
