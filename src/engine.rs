@@ -272,15 +272,19 @@ impl Engine {
         let in_rate = in_cfg.sample_rate.0;
         let out_rate = out.cfg.sample_rate.0;
 
+        // Monitoring is optional: if the headphones are missing, keep the mic working without it.
+        let mut mon_warning: Option<String> = None;
         let mon = match monitor {
-            Some(m) => {
-                let o = open_out(if m.is_empty() { None } else { Some(m) }).context("opening monitor device")?;
-                if o.dev.name().ok().as_deref() == Some(out_name.as_str()) {
+            Some(m) => match open_out(if m.is_empty() { None } else { Some(m) }) {
+                Ok(o) if o.dev.name().ok().as_deref() == Some(out_name.as_str()) => {
                     None // monitoring into the cable itself would double the signal
-                } else {
-                    Some(o)
                 }
-            }
+                Ok(o) => Some(o),
+                Err(e) => {
+                    mon_warning = Some(format!("\n\"Hear myself\" is off: {e:#}"));
+                    None
+                }
+            },
             None => None,
         };
 
@@ -326,13 +330,13 @@ impl Engine {
             }?;
             let out_stream = build_output_any(&out, out_cons, true, shared.clone())?;
             let mon_stream = match (&mon, mon_cons) {
-                (Some(m), Some(c)) => Some(build_output_any(m, c, false, shared.clone())?),
+                (Some(m), Some(c)) => build_output_any(m, c, false, shared.clone()).ok(),
                 _ => None,
             };
             in_stream.play()?;
             out_stream.play()?;
             if let Some(m) = &mon_stream {
-                m.play()?;
+                let _ = m.play();
             }
             Ok((in_stream, out_stream, mon_stream))
         })();
@@ -353,6 +357,9 @@ impl Engine {
         );
         if let Some(m) = &mon {
             info.push_str(&format!("\nmonitor → {}", m.dev.name().unwrap_or_default()));
+        }
+        if let Some(w) = mon_warning {
+            info.push_str(&w);
         }
         Ok(Self {
             running,
