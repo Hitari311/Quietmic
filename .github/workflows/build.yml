@@ -23,6 +23,16 @@ jobs:
         shell: bash
         run: |
           curl -sfL -o noisy.wav https://raw.githubusercontent.com/Rikorose/DeepFilterNet/main/assets/noisy_snr0.wav
+          # Real keyboard typing (CC0, unicaegames "Keyboard Soundpack #1" on OpenGameArt)
+          mkdir -p typing && cd typing
+          if curl -sfL -o pack.zip https://opengameart.org/sites/default/files/unicae_games_keyboard_soundpack_1.zip; then
+            unzip -oq pack.zip || 7z x -y pack.zip > /dev/null || true
+          fi
+          echo "typing pack contents:"; find . -type f | head -40
+          T=$(find . -type f -iname '*typ*.wav' -printf '%s %p\n' 2>/dev/null | sort -nr | head -1 | cut -d' ' -f2-)
+          [ -z "$T" ] && T=$(find . -type f -iname '*.wav' -printf '%s %p\n' 2>/dev/null | sort -nr | head -1 | cut -d' ' -f2-)
+          cd ..
+          if [ -n "$T" ]; then export QUIETMIC_EVAL_TYPING="$PWD/typing/${T#./}"; echo "using typing file: $QUIETMIC_EVAL_TYPING"; fi
           QUIETMIC_EVAL_WAV="$PWD/noisy.wav" cargo test --release eval -- --ignored --nocapture
       - name: Upload evaluation audio (listen to before/after)
         if: always()

@@ -288,6 +288,8 @@ pub fn detect_clicks(x: &[f32], sr: f32, p: DetParams) -> Vec<i64> {
 /// Delay the pre-declicker adds before the model (10 ms).
 pub const PRE_DELAY: usize = 480;
 /// Frequencies above this are removed around a click.
+/// Full-band dip applied over a click (keeps the click's low "thock" from reaching the model).
+pub const PRE_LF_FLOOR_DB: f32 = 0.0;
 pub const PRE_CUTOFF: f32 = 1000.0; // CI: same in-speech result as 2 kHz, much better in pauses
 const PRE_CONFIRM_BLOCKS: u32 = 7;
 const PRE_BEFORE: i64 = 48; // 1 ms before the click onset
@@ -306,6 +308,8 @@ pub struct PreDeclick {
     fir: FirLowPass,
     out_pos: i64,
     pub detected: u64,
+    /// Extra full-band attenuation in the click window (dB), for the low "thock".
+    pub lf_floor_db: f32,
 }
 
 impl PreDeclick {
@@ -318,7 +322,7 @@ impl PreDeclick {
         det.confirm = PRE_CONFIRM_BLOCKS;
         let mut line = VecDeque::with_capacity(PRE_DELAY);
         line.extend(std::iter::repeat(0.0).take(PRE_DELAY - FIR_DELAY));
-        Self { det, clicks: VecDeque::new(), line, fir: FirLowPass::new(cutoff, sr), out_pos: -(PRE_DELAY as i64), detected: 0 }
+        Self { det, clicks: VecDeque::new(), line, fir: FirLowPass::new(cutoff, sr), out_pos: -(PRE_DELAY as i64), detected: 0, lf_floor_db: PRE_LF_FLOOR_DB }
     }
 
     /// `out` receives `input` delayed by `PRE_DELAY` samples with clicks removed.
@@ -330,6 +334,7 @@ impl PreDeclick {
         self.det.feed(input, onset, &mut self.clicks);
         self.detected += (self.clicks.len() - before) as u64;
         let floor = if active { 10f32.powf(-floor_db.max(0.0) / 20.0) } else { 1.0 };
+        let lf = if active { 10f32.powf(-self.lf_floor_db.max(0.0) / 20.0) } else { 1.0 };
         for (x, o) in input.iter().zip(out.iter_mut()) {
             self.line.push_back(*x);
             let y0 = self.line.pop_front().unwrap_or(0.0);
@@ -358,7 +363,7 @@ impl PreDeclick {
             }
             let k = (1.0 - floor) * w;
             let (dry, low) = self.fir.tick(y0, k > 0.0);
-            *o = dry + (low - dry) * k;
+            *o = (dry + (low - dry) * k) * (1.0 - (1.0 - lf) * w);
             self.out_pos += 1;
         }
     }
