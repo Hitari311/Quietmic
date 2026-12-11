@@ -510,8 +510,27 @@ impl eframe::App for App {
                     }
                 });
 
-                ui.collapsing("Startup", |ui| {
+                ui.collapsing("Startup & reset", |ui| {
                     changed |= ui.checkbox(&mut self.s.autostart, "Turn on automatically when QuietMic opens").changed();
+                    if ui
+                        .button("↺ Reset to recommended settings")
+                        .on_hover_text("Restores the tested defaults. Your microphone / cable / headphone choices are kept.")
+                        .clicked()
+                    {
+                        let keep = (
+                            self.s.input.clone(),
+                            self.s.output.clone(),
+                            self.s.monitor_device.clone(),
+                            self.s.run_at_login,
+                        );
+                        self.s = Settings::default();
+                        self.s.input = keep.0;
+                        self.s.output = keep.1;
+                        self.s.monitor_device = keep.2;
+                        self.s.run_at_login = keep.3;
+                        changed = true;
+                        restart = true;
+                    }
                     if ui.checkbox(&mut self.s.run_at_login, "Open QuietMic when Windows starts (minimized)").changed() {
                         changed = true;
                         login_changed = true;
