@@ -46,6 +46,7 @@ impl Tray {
                 let on = !shared.enabled.load(Ordering::Relaxed);
                 shared.enabled.store(on, Ordering::Relaxed);
                 ctx.request_repaint();
+                crate::persist_enabled(on);
             } else if e.id == mute_id {
                 let m = !shared.muted.load(Ordering::Relaxed);
                 shared.muted.store(m, Ordering::Relaxed);

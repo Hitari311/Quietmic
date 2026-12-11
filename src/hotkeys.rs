@@ -37,6 +37,7 @@ pub fn setup(shared: Arc<Shared>, ctx: egui::Context) -> Option<Hotkeys> {
         } else if e.id == toggle_id {
             let on = !shared.enabled.load(Ordering::Relaxed);
             shared.enabled.store(on, Ordering::Relaxed);
+            crate::persist_enabled(on);
         }
         ctx.request_repaint();
     }));

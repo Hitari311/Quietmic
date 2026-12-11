@@ -39,10 +39,36 @@ pub fn set_run_at_login(_on: bool) -> Result<(), String> {
 }
 
 /// Holds a localhost port for the app's lifetime so a second copy can detect the first.
-pub struct InstanceLock(#[allow(dead_code)] TcpListener);
+pub struct InstanceLock(TcpListener);
+
+const INSTANCE_PORT: u16 = 47_391;
 
 pub fn single_instance() -> Option<InstanceLock> {
-    TcpListener::bind(("127.0.0.1", 47_391)).ok().map(InstanceLock)
+    TcpListener::bind(("127.0.0.1", INSTANCE_PORT)).ok().map(InstanceLock)
+}
+
+impl InstanceLock {
+    /// Calls `on_show` whenever another copy of QuietMic is launched (it asks us to show ourselves).
+    pub fn listen(&self, on_show: impl Fn() + Send + 'static) {
+        if let Ok(l) = self.0.try_clone() {
+            std::thread::Builder::new()
+                .name("quietmic-instance".into())
+                .spawn(move || {
+                    for conn in l.incoming() {
+                        if conn.is_ok() {
+                            on_show();
+                        }
+                    }
+                })
+                .ok();
+        }
+    }
+}
+
+/// Second launch: ask the running copy to show its window.
+pub fn notify_existing_instance() {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], INSTANCE_PORT));
+    let _ = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500));
 }
 
 #[cfg(windows)]

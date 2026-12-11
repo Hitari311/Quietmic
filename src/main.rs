@@ -106,6 +106,16 @@ fn load_settings() -> Settings {
     s
 }
 
+/// Saves the noise-suppression on/off state right away (used by the tray menu and hotkeys,
+/// which can fire while the window is hidden and the UI isn't running).
+pub(crate) fn persist_enabled(on: bool) {
+    let mut s = load_settings();
+    if s.enabled != on {
+        s.enabled = on;
+        save_settings(&s);
+    }
+}
+
 fn save_settings(s: &Settings) {
     if let Some(p) = settings_path() {
         if let Some(dir) = p.parent() {
@@ -172,6 +182,13 @@ impl App {
         {
             app.tray = tray::Tray::new(ctx.clone(), app.shared.clone());
             app.hotkeys = hotkeys::setup(app.shared.clone(), ctx.clone());
+            if let Some(lock) = &app._lock {
+                let ctx = ctx.clone();
+                lock.listen(move || {
+                    tray::show_window();
+                    ctx.request_repaint();
+                });
+            }
         }
         #[cfg(not(windows))]
         let _ = ctx;
@@ -656,7 +673,9 @@ impl eframe::App for App {
 
 fn main() -> eframe::Result<()> {
     let Some(lock) = platform::single_instance() else {
-        // Another QuietMic is already running; two copies would fight over the cable.
+        // Another QuietMic is already running (maybe hidden in the tray): bring it to the front
+        // instead of starting a second copy that would fight over the cable.
+        platform::notify_existing_instance();
         return Ok(());
     };
     let minimized = std::env::args().any(|a| a == "--minimized");
