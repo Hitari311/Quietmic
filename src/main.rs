@@ -182,7 +182,8 @@ impl eframe::App for App {
                 if ui.add_sized([110.0, 32.0], egui::Button::new(if running { "■ Stop" } else { "▶ Start" })).clicked() {
                     if running { self.stop() } else { self.start() }
                 }
-                changed |= ui.toggle_value(&mut self.s.enabled, if self.s.enabled { "🔇 Noise suppression ON" } else { "Noise suppression OFF" }).changed();
+                let label = if self.s.enabled { "🔇 Noise suppression ON" } else { "Noise suppression OFF" };
+                changed |= ui.toggle_value(&mut self.s.enabled, label).changed();
             });
 
             ui.add_space(4.0);
