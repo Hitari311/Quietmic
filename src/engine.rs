@@ -1,11 +1,12 @@
 //! Real-time pipeline:
 //!   real mic --(cpal)--> ring --> [resample to 48k] --> DeepFilterNet3 (10 ms hops)
-//!   --> optional voice gate --> [resample] --> ring --(cpal)--> virtual cable ("CABLE Input")
+//!   --> voice gate --> volume + limiter --> [resample] --> ring --(cpal)--> virtual cable
+//!                                                    \--> optional monitor (headphones)
 //! Discord / Zoom / OBS then use "CABLE Output" as their microphone.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
+use std::thread::{JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
@@ -15,6 +16,7 @@ use df::tract::{DfParams, DfTract, RuntimeParams};
 use ndarray::{ArrayView2, ArrayViewMut2};
 use rtrb::{Consumer, Producer, RingBuffer};
 
+use crate::dsp::{Gate, Limiter};
 use crate::resample::Resampler;
 
 const MODEL_SR: u32 = 48_000;
@@ -32,12 +34,16 @@ pub struct Shared {
     atten_db: AtomicU32,
     pub gate: AtomicBool,
     gate_thresh_db: AtomicU32,
+    volume: AtomicU32,
     in_peak: AtomicU32,
     out_peak: AtomicU32,
     lsnr: AtomicU32,
     load: AtomicU32,
+    gate_open: AtomicBool,
     pub underruns: AtomicU64,
     pub model_ready: AtomicBool,
+    /// Set by audio error callbacks (device unplugged, format changed...). GUI restarts the engine.
+    pub device_error: AtomicBool,
     pub status: Mutex<String>,
 }
 
@@ -48,30 +54,60 @@ impl Shared {
             atten_db: AtomicU32::new(0),
             gate: AtomicBool::new(false),
             gate_thresh_db: AtomicU32::new(0),
+            volume: AtomicU32::new(0),
             in_peak: AtomicU32::new(0),
             out_peak: AtomicU32::new(0),
             lsnr: AtomicU32::new(0),
             load: AtomicU32::new(0),
+            gate_open: AtomicBool::new(true),
             underruns: AtomicU64::new(0),
             model_ready: AtomicBool::new(false),
+            device_error: AtomicBool::new(false),
             status: Mutex::new(String::from("Stopped")),
         };
         st(&s.atten_db, 100.0);
         st(&s.gate_thresh_db, -5.0);
+        st(&s.volume, 1.0);
         Arc::new(s)
     }
-    pub fn set_atten_db(&self, v: f32) { st(&self.atten_db, v) }
-    pub fn set_gate_thresh_db(&self, v: f32) { st(&self.gate_thresh_db, v) }
-    pub fn in_peak(&self) -> f32 { ld(&self.in_peak) }
-    pub fn out_peak(&self) -> f32 { ld(&self.out_peak) }
-    pub fn lsnr(&self) -> f32 { ld(&self.lsnr) }
+    pub fn set_atten_db(&self, v: f32) {
+        st(&self.atten_db, v)
+    }
+    pub fn set_gate_thresh_db(&self, v: f32) {
+        st(&self.gate_thresh_db, v)
+    }
+    pub fn set_volume(&self, v: f32) {
+        st(&self.volume, v)
+    }
+    pub fn in_peak(&self) -> f32 {
+        ld(&self.in_peak)
+    }
+    pub fn out_peak(&self) -> f32 {
+        ld(&self.out_peak)
+    }
+    pub fn lsnr(&self) -> f32 {
+        ld(&self.lsnr)
+    }
+    pub fn gate_open(&self) -> bool {
+        self.gate_open.load(Ordering::Relaxed)
+    }
     /// Processing time / real time (0.1 = uses 10% of one core).
-    pub fn load(&self) -> f32 { ld(&self.load) }
+    pub fn load(&self) -> f32 {
+        ld(&self.load)
+    }
     pub fn set_status(&self, s: impl Into<String>) {
-        if let Ok(mut g) = self.status.lock() { *g = s.into(); }
+        if let Ok(mut g) = self.status.lock() {
+            *g = s.into();
+        }
     }
     pub fn status(&self) -> String {
         self.status.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+    fn reset_meters(&self) {
+        st(&self.in_peak, 0.0);
+        st(&self.out_peak, 0.0);
+        st(&self.lsnr, 0.0);
+        st(&self.load, 0.0);
     }
 }
 
@@ -87,6 +123,15 @@ pub fn output_names() -> Vec<String> {
         .output_devices()
         .map(|it| it.filter_map(|d| d.name().ok()).collect())
         .unwrap_or_default()
+}
+
+pub fn default_output_name() -> Option<String> {
+    cpal::default_host().default_output_device().and_then(|d| d.name().ok())
+}
+
+pub fn is_virtual_cable(name: &str) -> bool {
+    let n = name.to_lowercase();
+    n.contains("cable") || n.contains("voicemeeter") || n.contains("virtual")
 }
 
 /// Best guess for the virtual cable's playback side.
@@ -107,6 +152,7 @@ fn find_device(inputs: bool, name: Option<&str>) -> Result<Device> {
         if let Some(d) = devs.find(|d| d.name().map(|n| n == name).unwrap_or(false)) {
             return Ok(d);
         }
+        return Err(anyhow!("device \"{name}\" is not connected"));
     }
     let d = if inputs { host.default_input_device() } else { host.default_output_device() };
     d.ok_or_else(|| anyhow!("no {} device found", if inputs { "input" } else { "output" }))
@@ -117,6 +163,7 @@ pub struct Engine {
     worker: Option<JoinHandle<()>>,
     _in_stream: Stream,
     _out_stream: Stream,
+    _mon_stream: Option<Stream>,
     pub info: String,
 }
 
@@ -124,29 +171,69 @@ impl Drop for Engine {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Relaxed);
         if let Some(h) = self.worker.take() {
+            h.thread().unpark();
             let _ = h.join();
         }
     }
 }
 
+struct OutSide {
+    dev: Device,
+    sup: cpal::SupportedStreamConfig,
+    cfg: StreamConfig,
+}
+
+fn open_out(name: Option<&str>) -> Result<OutSide> {
+    let dev = find_device(false, name)?;
+    let sup = dev.default_output_config().context("output config")?;
+    let cfg = sup.config();
+    Ok(OutSide { dev, sup, cfg })
+}
+
 impl Engine {
-    pub fn start(input: Option<&str>, output: Option<&str>, shared: Arc<Shared>) -> Result<Self> {
+    /// `monitor`: Some(device name or "" for system default) to also play the cleaned voice there.
+    pub fn start(
+        input: Option<&str>,
+        output: Option<&str>,
+        monitor: Option<&str>,
+        shared: Arc<Shared>,
+    ) -> Result<Self> {
+        shared.device_error.store(false, Ordering::Relaxed);
+        shared.reset_meters();
+
         let in_dev = find_device(true, input).context("opening microphone")?;
-        let out_dev = find_device(false, output).context("opening output device")?;
-        if in_dev.name().ok() == out_dev.name().ok() {
-            return Err(anyhow!("input and output are the same device"));
-        }
+        let out = open_out(output).context("opening output device")?;
+        let in_name = in_dev.name().unwrap_or_default();
+        let out_name = out.dev.name().unwrap_or_default();
 
         let in_sup = in_dev.default_input_config().context("mic config")?;
-        let out_sup = out_dev.default_output_config().context("output config")?;
         let in_cfg: StreamConfig = in_sup.config();
-        let out_cfg: StreamConfig = out_sup.config();
         let in_rate = in_cfg.sample_rate.0;
-        let out_rate = out_cfg.sample_rate.0;
+        let out_rate = out.cfg.sample_rate.0;
+
+        let mon = match monitor {
+            Some(m) => {
+                let o = open_out(if m.is_empty() { None } else { Some(m) }).context("opening monitor device")?;
+                if o.dev.name().ok().as_deref() == Some(out_name.as_str()) {
+                    None // monitoring into the cable itself would double the signal
+                } else {
+                    Some(o)
+                }
+            }
+            None => None,
+        };
 
         // 1 s of headroom each way; actual latency is kept small by the output side.
         let (in_prod, in_cons) = RingBuffer::<f32>::new(in_rate as usize);
         let (out_prod, out_cons) = RingBuffer::<f32>::new(out_rate as usize);
+        let (mon_prod, mon_cons, mon_rate) = match &mon {
+            Some(m) => {
+                let r = m.cfg.sample_rate.0;
+                let (p, c) = RingBuffer::<f32>::new(r as usize);
+                (Some(p), Some(c), r)
+            }
+            None => (None, None, MODEL_SR),
+        };
 
         let running = Arc::new(AtomicBool::new(true));
         shared.model_ready.store(false, Ordering::Relaxed);
@@ -158,62 +245,136 @@ impl Engine {
             std::thread::Builder::new()
                 .name("quietmic-dsp".into())
                 .spawn(move || {
-                    if let Err(e) = dsp_loop(in_cons, out_prod, in_rate, out_rate, &running, &shared) {
+                    crate::platform::boost_current_thread();
+                    let r = dsp_loop(in_cons, out_prod, mon_prod, in_rate, out_rate, mon_rate, &running, &shared);
+                    if let Err(e) = r {
                         shared.set_status(format!("Error: {e:#}"));
                     }
                 })?
         };
+        let dsp_thread = worker.thread().clone();
 
-        let in_stream = match in_sup.sample_format() {
-            SampleFormat::F32 => build_input::<f32>(&in_dev, &in_cfg, in_prod, shared.clone()),
-            SampleFormat::I16 => build_input::<i16>(&in_dev, &in_cfg, in_prod, shared.clone()),
-            SampleFormat::U16 => build_input::<u16>(&in_dev, &in_cfg, in_prod, shared.clone()),
-            SampleFormat::I32 => build_input::<i32>(&in_dev, &in_cfg, in_prod, shared.clone()),
-            f => Err(anyhow!("unsupported mic sample format {f:?}")),
-        }?;
-        // Keep at most ~30 ms queued for the output device; never let latency creep up.
-        let max_queue = (out_rate as usize * 30) / 1000;
-        let prebuffer = (out_rate as usize * 10) / 1000;
-        let out_stream = match out_sup.sample_format() {
-            SampleFormat::F32 => build_output::<f32>(&out_dev, &out_cfg, out_cons, prebuffer, max_queue, shared.clone()),
-            SampleFormat::I16 => build_output::<i16>(&out_dev, &out_cfg, out_cons, prebuffer, max_queue, shared.clone()),
-            SampleFormat::U16 => build_output::<u16>(&out_dev, &out_cfg, out_cons, prebuffer, max_queue, shared.clone()),
-            SampleFormat::I32 => build_output::<i32>(&out_dev, &out_cfg, out_cons, prebuffer, max_queue, shared.clone()),
-            f => Err(anyhow!("unsupported output sample format {f:?}")),
-        }?;
-        in_stream.play()?;
-        out_stream.play()?;
+        // From here on, if anything fails the `running` flag must be cleared so the worker exits.
+        let built = (|| -> Result<(Stream, Stream, Option<Stream>)> {
+            let in_stream = match in_sup.sample_format() {
+                SampleFormat::F32 => build_input::<f32>(&in_dev, &in_cfg, in_prod, dsp_thread, shared.clone()),
+                SampleFormat::I16 => build_input::<i16>(&in_dev, &in_cfg, in_prod, dsp_thread, shared.clone()),
+                SampleFormat::U16 => build_input::<u16>(&in_dev, &in_cfg, in_prod, dsp_thread, shared.clone()),
+                SampleFormat::I32 => build_input::<i32>(&in_dev, &in_cfg, in_prod, dsp_thread, shared.clone()),
+                f => Err(anyhow!("unsupported mic sample format {f:?}")),
+            }?;
+            let out_stream = build_output_any(&out, out_cons, true, shared.clone())?;
+            let mon_stream = match (&mon, mon_cons) {
+                (Some(m), Some(c)) => Some(build_output_any(m, c, false, shared.clone())?),
+                _ => None,
+            };
+            in_stream.play()?;
+            out_stream.play()?;
+            if let Some(m) = &mon_stream {
+                m.play()?;
+            }
+            Ok((in_stream, out_stream, mon_stream))
+        })();
 
-        let info = format!(
+        let (in_stream, out_stream, mon_stream) = match built {
+            Ok(s) => s,
+            Err(e) => {
+                running.store(false, Ordering::Relaxed);
+                worker.thread().unpark();
+                let _ = worker.join();
+                return Err(e);
+            }
+        };
+
+        let mut info = format!(
             "{} ({} Hz, {} ch)  →  {} ({} Hz, {} ch)",
-            in_dev.name().unwrap_or_default(), in_rate, in_cfg.channels,
-            out_dev.name().unwrap_or_default(), out_rate, out_cfg.channels
+            in_name, in_rate, in_cfg.channels, out_name, out_rate, out.cfg.channels
         );
-        Ok(Self { running, worker: Some(worker), _in_stream: in_stream, _out_stream: out_stream, info })
+        if let Some(m) = &mon {
+            info.push_str(&format!("\nmonitor → {}", m.dev.name().unwrap_or_default()));
+        }
+        Ok(Self {
+            running,
+            worker: Some(worker),
+            _in_stream: in_stream,
+            _out_stream: out_stream,
+            _mon_stream: mon_stream,
+            info,
+        })
+    }
+
+    /// False once the DSP thread has exited (model failed to load, etc.).
+    pub fn is_alive(&self) -> bool {
+        self.worker.as_ref().map(|w| !w.is_finished()).unwrap_or(false)
     }
 }
 
-fn build_input<T>(dev: &Device, cfg: &StreamConfig, mut prod: Producer<f32>, shared: Arc<Shared>) -> Result<Stream>
+fn build_input<T>(
+    dev: &Device,
+    cfg: &StreamConfig,
+    mut prod: Producer<f32>,
+    dsp: Thread,
+    shared: Arc<Shared>,
+) -> Result<Stream>
 where
     T: SizedSample,
     f32: FromSample<T>,
 {
-    let ch = cfg.channels as usize;
+    let ch = (cfg.channels as usize).max(1);
     let err_shared = shared.clone();
+    // Some USB/laptop mics are "stereo" with only one live channel. Follow the louder one,
+    // with hysteresis so we don't flip between channels mid-word.
+    let mut energy = vec![0f32; ch];
+    let mut cur = 0usize;
     let stream = dev.build_input_stream(
         cfg,
         move |data: &[T], _: &cpal::InputCallbackInfo| {
-            // Use the first channel (most mics are mono or duplicate L/R).
+            if ch > 1 {
+                for e in energy.iter_mut() {
+                    *e *= 0.95;
+                }
+                for frame in data.chunks(ch) {
+                    for (c, &x) in frame.iter().enumerate() {
+                        let v = f32::from_sample(x);
+                        energy[c] += v * v;
+                    }
+                }
+                let (best, &be) = energy
+                    .iter()
+                    .enumerate()
+                    .fold((0, &0f32), |a, b| if *b.1 > *a.1 { b } else { a });
+                if best != cur && be > energy[cur] * 4.0 + 1e-6 {
+                    cur = best;
+                }
+            }
             for frame in data.chunks(ch) {
-                if prod.push(f32::from_sample(frame[0])).is_err() {
+                if prod.push(f32::from_sample(frame[cur])).is_err() {
                     break; // DSP thread stalled; drop rather than block the audio thread
                 }
             }
+            dsp.unpark(); // wake the DSP thread immediately (no 15 ms Windows sleep granularity)
         },
-        move |e| err_shared.set_status(format!("Mic error: {e}")),
+        move |e| {
+            err_shared.set_status(format!("Mic error: {e}"));
+            err_shared.device_error.store(true, Ordering::Relaxed);
+        },
         None,
     )?;
     Ok(stream)
+}
+
+fn build_output_any(o: &OutSide, cons: Consumer<f32>, main: bool, shared: Arc<Shared>) -> Result<Stream> {
+    let rate = o.cfg.sample_rate.0 as usize;
+    // Keep at most ~30 ms queued for the device; never let latency creep up.
+    let max_queue = rate * 30 / 1000;
+    let prebuffer = rate * 10 / 1000;
+    match o.sup.sample_format() {
+        SampleFormat::F32 => build_output::<f32>(&o.dev, &o.cfg, cons, prebuffer, max_queue, main, shared),
+        SampleFormat::I16 => build_output::<i16>(&o.dev, &o.cfg, cons, prebuffer, max_queue, main, shared),
+        SampleFormat::U16 => build_output::<u16>(&o.dev, &o.cfg, cons, prebuffer, max_queue, main, shared),
+        SampleFormat::I32 => build_output::<i32>(&o.dev, &o.cfg, cons, prebuffer, max_queue, main, shared),
+        f => Err(anyhow!("unsupported output sample format {f:?}")),
+    }
 }
 
 fn build_output<T>(
@@ -222,12 +383,13 @@ fn build_output<T>(
     mut cons: Consumer<f32>,
     prebuffer: usize,
     max_queue: usize,
+    main: bool,
     shared: Arc<Shared>,
 ) -> Result<Stream>
 where
     T: SizedSample + FromSample<f32>,
 {
-    let ch = cfg.channels as usize;
+    let ch = (cfg.channels as usize).max(1);
     let err_shared = shared.clone();
     let mut primed = false;
     let stream = dev.build_output_stream(
@@ -250,7 +412,9 @@ where
                         Ok(s) => s,
                         Err(_) => {
                             primed = false;
-                            shared.underruns.fetch_add(1, Ordering::Relaxed);
+                            if main {
+                                shared.underruns.fetch_add(1, Ordering::Relaxed);
+                            }
                             0.0
                         }
                     }
@@ -263,17 +427,37 @@ where
                 }
             }
         },
-        move |e| err_shared.set_status(format!("Output error: {e}")),
+        move |e| {
+            err_shared.set_status(format!("Output error: {e}"));
+            err_shared.device_error.store(true, Ordering::Relaxed);
+        },
         None,
     )?;
     Ok(stream)
 }
 
+fn push_all(p: &mut Producer<f32>, buf: &[f32]) {
+    let n = p.slots().min(buf.len());
+    if n == 0 {
+        return;
+    }
+    if let Ok(mut chunk) = p.write_chunk(n) {
+        let (a, b) = chunk.as_mut_slices();
+        let la = a.len();
+        a.copy_from_slice(&buf[..la]);
+        b.copy_from_slice(&buf[la..n]);
+        chunk.commit_all();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn dsp_loop(
     mut in_cons: Consumer<f32>,
     mut out_prod: Producer<f32>,
+    mut mon_prod: Option<Producer<f32>>,
     in_rate: u32,
     out_rate: u32,
+    mon_rate: u32,
     running: &AtomicBool,
     shared: &Shared,
 ) -> Result<()> {
@@ -285,16 +469,22 @@ fn dsp_loop(
 
     let mut rs_in = Resampler::new(in_rate, MODEL_SR);
     let mut rs_out = Resampler::new(MODEL_SR, out_rate);
+    let mut rs_mon = Resampler::new(MODEL_SR, mon_rate);
     let mut raw: Vec<f32> = Vec::with_capacity(8192);
     let mut pending: Vec<f32> = Vec::with_capacity(8192);
     let mut enhanced = vec![0f32; hop];
     let mut out_buf: Vec<f32> = Vec::with_capacity(8192);
+    let mut mon_buf: Vec<f32> = Vec::with_capacity(8192);
 
-    // Voice gate state
-    let mut gain = 1.0f32;
-    let mut hold = 0u32;
-    let hold_frames = (0.30 / frame_secs) as u32; // keep open 300 ms after speech
+    let mut gate = Gate::new(frame_secs);
+    let mut limiter = Limiter::new();
     let mut load_avg = 0.0f32;
+
+    // Throw away whatever piled up while the model was loading.
+    let backlog = in_cons.slots();
+    if let Ok(c) = in_cons.read_chunk(backlog) {
+        c.commit_all();
+    }
 
     shared.model_ready.store(true, Ordering::Relaxed);
     shared.set_status("Running");
@@ -302,7 +492,8 @@ fn dsp_loop(
     while running.load(Ordering::Relaxed) {
         let n = in_cons.slots();
         if n == 0 {
-            std::thread::sleep(Duration::from_millis(1));
+            // Woken by the mic callback; timeout is only a safety net.
+            std::thread::park_timeout(Duration::from_millis(20));
             continue;
         }
         if let Ok(chunk) = in_cons.read_chunk(n) {
@@ -324,55 +515,45 @@ fn dsp_loop(
                 df.set_atten_lim(want);
                 atten = want;
             }
+            let enabled = shared.enabled.load(Ordering::Relaxed);
 
             let in_pk = frame.iter().fold(0f32, |m, s| m.max(s.abs()));
             let t0 = Instant::now();
-            let mut lsnr = 99.0;
-            if shared.enabled.load(Ordering::Relaxed) {
-                let noisy = ArrayView2::from_shape((1, hop), frame)?;
-                let enh = ArrayViewMut2::from_shape((1, hop), &mut enhanced[..])?;
-                lsnr = df.process(noisy, enh)?;
-            } else {
+            // Always run the model so its internal state stays warm: toggling ON is instant.
+            let noisy = ArrayView2::from_shape((1, hop), frame)?;
+            let enh = ArrayViewMut2::from_shape((1, hop), &mut enhanced[..])?;
+            let lsnr = df.process(noisy, enh)?;
+            if !enabled {
                 enhanced.copy_from_slice(frame);
             }
             let load = t0.elapsed().as_secs_f32() / frame_secs;
             load_avg = load_avg * 0.95 + load * 0.05;
 
-            // Optional gate: fully mutes when the model sees no speech (Krisp-like dead air).
-            let target = if shared.gate.load(Ordering::Relaxed) && shared.enabled.load(Ordering::Relaxed) {
-                if lsnr > ld(&shared.gate_thresh_db) {
-                    hold = hold_frames;
-                } else {
-                    hold = hold.saturating_sub(1);
-                }
-                if hold > 0 { 1.0 } else { 0.0 }
-            } else {
-                1.0
-            };
-            let k = if target > gain { 0.7 } else { 0.15 }; // fast open, gentle close
-            let g1 = gain + (target - gain) * k;
-            for (i, s) in enhanced.iter_mut().enumerate() {
-                let g = gain + (g1 - gain) * (i as f32 / hop as f32);
-                *s = (*s * g).clamp(-1.0, 1.0);
-            }
-            gain = g1;
+            // Optional gate: fully mutes when the model hears no speech (Krisp-like dead air).
+            let gate_on = enabled && shared.gate.load(Ordering::Relaxed);
+            let open = gate.process(&mut enhanced, lsnr, gate_on, ld(&shared.gate_thresh_db));
+            limiter.process(&mut enhanced, ld(&shared.volume));
 
             let out_pk = enhanced.iter().fold(0f32, |m, s| m.max(s.abs()));
             st(&shared.in_peak, in_pk);
             st(&shared.out_peak, out_pk);
             st(&shared.lsnr, lsnr);
             st(&shared.load, load_avg);
+            shared.gate_open.store(open, Ordering::Relaxed);
 
             rs_out.process(&enhanced, &mut out_buf);
+            if mon_prod.is_some() {
+                rs_mon.process(&enhanced, &mut mon_buf);
+            }
         }
         pending.drain(..start);
 
-        for &s in &out_buf {
-            if out_prod.push(s).is_err() {
-                break;
-            }
-        }
+        push_all(&mut out_prod, &out_buf);
         out_buf.clear();
+        if let Some(p) = mon_prod.as_mut() {
+            push_all(p, &mon_buf);
+            mon_buf.clear();
+        }
     }
     shared.set_status("Stopped");
     Ok(())

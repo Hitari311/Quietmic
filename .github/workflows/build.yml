@@ -4,6 +4,9 @@ on:
   push:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   windows:
     runs-on: windows-latest
@@ -11,11 +14,24 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build
-        run: cargo build --release
       - name: Test
         run: cargo test --release
+      - name: Build
+        run: cargo build --release
       - uses: actions/upload-artifact@v4
         with:
           name: QuietMic-windows
           path: target/release/quietmic.exe
+      # Every successful build on main replaces the "latest" release, so the newest
+      # quietmic.exe is always one click away on the repo's Releases page.
+      - name: Publish latest release
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest -y --cleanup-tag || true
+          gh release create latest target/release/quietmic.exe \
+            --prerelease --target "${{ github.sha }}" \
+            --title "QuietMic latest build" \
+            --notes "Built from ${{ github.sha }}. Download quietmic.exe below. Setup steps are in the README."

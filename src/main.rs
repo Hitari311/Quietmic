@@ -1,12 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod dsp;
 mod engine;
+mod platform;
 mod resample;
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use serde::{Deserialize, Serialize};
@@ -23,19 +25,29 @@ struct Settings {
     strength_db: f32,
     gate: bool,
     gate_thresh_db: f32,
+    /// Output volume in dB (limited so it never clips).
+    volume_db: f32,
+    monitor: bool,
+    /// None = system default speakers/headphones.
+    monitor_device: Option<String>,
     autostart: bool,
+    run_at_login: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             input: None,
-            output: engine::guess_cable_output(),
+            output: None,
             enabled: true,
             strength_db: 100.0,
             gate: false,
             gate_thresh_db: -5.0,
+            volume_db: 0.0,
+            monitor: false,
+            monitor_device: None,
             autostart: true,
+            run_at_login: false,
         }
     }
 }
@@ -45,15 +57,21 @@ fn settings_path() -> Option<PathBuf> {
 }
 
 fn load_settings() -> Settings {
-    settings_path()
+    let mut s: Settings = settings_path()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if s.output.is_none() {
+        s.output = engine::guess_cable_output();
+    }
+    s
 }
 
 fn save_settings(s: &Settings) {
     if let Some(p) = settings_path() {
-        let _ = std::fs::create_dir_all(p.parent().unwrap());
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
         let _ = std::fs::write(p, serde_json::to_string_pretty(s).unwrap_or_default());
     }
 }
@@ -62,29 +80,41 @@ struct App {
     s: Settings,
     shared: Arc<Shared>,
     engine: Option<Engine>,
+    /// What the user asked for; if true and the engine dies we keep retrying.
+    want_running: bool,
+    retry_at: Option<Instant>,
     inputs: Vec<String>,
     outputs: Vec<String>,
     error: Option<String>,
+    note: Option<String>,
     in_meter: f32,
     out_meter: f32,
+    start_minimized: bool,
+    first_frame: bool,
+    _lock: Option<platform::InstanceLock>,
 }
 
 impl App {
-    fn new() -> Self {
+    fn new(start_minimized: bool, lock: Option<platform::InstanceLock>) -> Self {
         let s = load_settings();
-        let shared = Shared::new();
         let mut app = Self {
+            want_running: s.autostart && s.output.is_some(),
             s,
-            shared,
+            shared: Shared::new(),
             engine: None,
+            retry_at: None,
             inputs: engine::input_names(),
             outputs: engine::output_names(),
             error: None,
-            in_meter: 0.0,
-            out_meter: 0.0,
+            note: None,
+            in_meter: -60.0,
+            out_meter: -60.0,
+            start_minimized,
+            first_frame: true,
+            _lock: lock,
         };
         app.push_settings();
-        if app.s.autostart && app.s.output.is_some() {
+        if app.want_running {
             app.start();
         }
         app
@@ -95,23 +125,67 @@ impl App {
         self.shared.set_atten_db(self.s.strength_db);
         self.shared.gate.store(self.s.gate, Ordering::Relaxed);
         self.shared.set_gate_thresh_db(self.s.gate_thresh_db);
+        self.shared.set_volume(10f32.powf(self.s.volume_db / 20.0));
     }
 
     fn start(&mut self) {
         self.engine = None;
-        self.error = None;
-        match Engine::start(self.s.input.as_deref(), self.s.output.as_deref(), self.shared.clone()) {
-            Ok(e) => self.engine = Some(e),
+        let monitor = if self.s.monitor {
+            Some(self.s.monitor_device.clone().unwrap_or_default())
+        } else {
+            None
+        };
+        match Engine::start(
+            self.s.input.as_deref(),
+            self.s.output.as_deref(),
+            monitor.as_deref(),
+            self.shared.clone(),
+        ) {
+            Ok(e) => {
+                self.engine = Some(e);
+                self.error = None;
+                self.retry_at = None;
+            }
             Err(e) => {
                 self.error = Some(format!("{e:#}"));
-                self.shared.set_status("Stopped");
+                self.shared.set_status("Waiting for device…");
+                self.retry_at = Some(Instant::now() + Duration::from_secs(3));
             }
         }
     }
 
     fn stop(&mut self) {
         self.engine = None;
+        self.retry_at = None;
+        self.error = None;
         self.shared.set_status("Stopped");
+    }
+
+    /// Recover from unplugged/changed devices and failed starts (e.g. at Windows login,
+    /// when audio devices show up a few seconds after the app).
+    fn supervise(&mut self) {
+        if !self.want_running {
+            return;
+        }
+        let dead = match &self.engine {
+            Some(e) => !e.is_alive() || self.shared.device_error.load(Ordering::Relaxed),
+            None => false,
+        };
+        if dead {
+            let st = self.shared.status();
+            self.engine = None;
+            self.error = Some(format!("{st} — reconnecting…"));
+            self.retry_at = Some(Instant::now() + Duration::from_secs(2));
+        }
+        if self.engine.is_none() {
+            if let Some(t) = self.retry_at {
+                if Instant::now() >= t {
+                    self.inputs = engine::input_names();
+                    self.outputs = engine::output_names();
+                    self.start();
+                }
+            }
+        }
     }
 }
 
@@ -121,30 +195,55 @@ fn db(x: f32) -> f32 {
 
 fn meter(ui: &mut egui::Ui, label: &str, level_db: f32) {
     let frac = ((level_db + 60.0) / 60.0).clamp(0.0, 1.0);
+    let color = if level_db > -3.0 {
+        egui::Color32::from_rgb(220, 70, 60)
+    } else if level_db > -12.0 {
+        egui::Color32::from_rgb(220, 180, 60)
+    } else {
+        egui::Color32::from_rgb(70, 180, 100)
+    };
     ui.horizontal(|ui| {
         ui.add_sized([64.0, 18.0], egui::Label::new(label));
-        ui.add(egui::ProgressBar::new(frac).desired_width(260.0).text(format!("{level_db:.0} dB")));
+        ui.add(
+            egui::ProgressBar::new(frac)
+                .desired_width(280.0)
+                .fill(color)
+                .text(format!("{level_db:.0} dB")),
+        );
     });
 }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.first_frame {
+            self.first_frame = false;
+            if self.start_minimized {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+        }
         ctx.request_repaint_after(Duration::from_millis(50));
+        self.supervise();
+
         // Peak meters with a little decay so they're readable.
         self.in_meter = (self.in_meter - 1.5).max(db(self.shared.in_peak()));
         self.out_meter = (self.out_meter - 1.5).max(db(self.shared.out_peak()));
 
         let mut changed = false;
         let mut restart = false;
+        let mut toggle_run = false;
+        let mut login_changed = false;
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("QuietMic — AI noise suppression");
+            ui.horizontal(|ui| {
+                ui.heading("QuietMic");
+                ui.label("AI noise suppression");
+            });
             ui.add_space(6.0);
 
             egui::Grid::new("devices").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
                 ui.label("Microphone");
                 let cur = self.s.input.clone().unwrap_or_else(|| "System default".into());
-                egui::ComboBox::from_id_source("in").width(300.0).selected_text(cur).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_source("in").width(320.0).selected_text(cur).show_ui(ui, |ui| {
                     restart |= ui.selectable_value(&mut self.s.input, None, "System default").changed();
                     for n in &self.inputs {
                         if n.to_lowercase().contains("cable output") {
@@ -157,7 +256,7 @@ impl eframe::App for App {
 
                 ui.label("Send to");
                 let cur = self.s.output.clone().unwrap_or_else(|| "— pick CABLE Input —".into());
-                egui::ComboBox::from_id_source("out").width(300.0).selected_text(cur).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_source("out").width(320.0).selected_text(cur).show_ui(ui, |ui| {
                     for n in &self.outputs {
                         restart |= ui.selectable_value(&mut self.s.output, Some(n.clone()), n).changed();
                     }
@@ -168,19 +267,34 @@ impl eframe::App for App {
             if ui.small_button("⟳ Refresh devices").clicked() {
                 self.inputs = engine::input_names();
                 self.outputs = engine::output_names();
+                if self.s.output.is_none() {
+                    self.s.output = engine::guess_cable_output();
+                    restart = self.s.output.is_some();
+                }
             }
-            if self.s.output.as_deref().map_or(true, |o| !o.to_lowercase().contains("cable")) {
+
+            let out_is_cable = self.s.output.as_deref().map_or(false, engine::is_virtual_cable);
+            if !out_is_cable {
                 ui.colored_label(
                     egui::Color32::from_rgb(230, 170, 60),
-                    "Install VB-Audio Virtual Cable, pick \"CABLE Input\" here,\nthen choose \"CABLE Output\" as the mic in Discord.",
+                    "Install VB-Audio Virtual Cable (free), pick \"CABLE Input\" above,\nthen choose \"CABLE Output\" as the microphone in Discord.",
+                );
+                if ui.link("Download VB-Cable").clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab("https://vb-audio.com/Cable/"));
+                }
+            } else if engine::default_output_name().as_deref() == self.s.output.as_deref() {
+                ui.colored_label(
+                    egui::Color32::from_rgb(230, 170, 60),
+                    "\"CABLE Input\" is your Windows default speaker, so you won't hear\nother sounds. Set your real speakers/headphones as default in Windows.",
                 );
             }
 
             ui.separator();
             ui.horizontal(|ui| {
                 let running = self.engine.is_some();
-                if ui.add_sized([110.0, 32.0], egui::Button::new(if running { "■ Stop" } else { "▶ Start" })).clicked() {
-                    if running { self.stop() } else { self.start() }
+                let label = if running || self.retry_at.is_some() { "■ Stop" } else { "▶ Start" };
+                if ui.add_sized([110.0, 32.0], egui::Button::new(label)).clicked() {
+                    toggle_run = true;
                 }
                 let label = if self.s.enabled { "🔇 Noise suppression ON" } else { "Noise suppression OFF" };
                 changed |= ui.toggle_value(&mut self.s.enabled, label).changed();
@@ -189,19 +303,64 @@ impl eframe::App for App {
             ui.add_space(4.0);
             changed |= ui
                 .add(egui::Slider::new(&mut self.s.strength_db, 6.0..=100.0).text("strength (dB)").step_by(1.0))
-                .on_hover_text("How much noise is removed. 100 = everything that isn't voice (Krisp-like). Lower keeps some room sound.")
+                .on_hover_text("How much noise is removed. 100 = everything that isn't voice (Krisp-like). Lower keeps some room sound and can sound more natural.")
                 .changed();
             changed |= ui
-                .checkbox(&mut self.s.gate, "Full silence between words (voice gate)")
-                .on_hover_text("Mutes the mic completely when the model hears no speech.")
+                .add(egui::Slider::new(&mut self.s.volume_db, -12.0..=12.0).text("output volume (dB)").step_by(0.5))
+                .on_hover_text("Make your voice louder or quieter. A limiter stops it from ever clipping.")
                 .changed();
+            ui.horizontal(|ui| {
+                changed |= ui
+                    .checkbox(&mut self.s.gate, "Full silence between words")
+                    .on_hover_text("Mutes the mic completely when the model hears no speech. Great against keyboard clicks while you're quiet.")
+                    .changed();
+                if self.s.gate && self.engine.is_some() {
+                    let (c, t) = if self.shared.gate_open() {
+                        (egui::Color32::from_rgb(70, 180, 100), "● open")
+                    } else {
+                        (egui::Color32::GRAY, "● muted")
+                    };
+                    ui.colored_label(c, t);
+                }
+            });
             if self.s.gate {
                 changed |= ui
                     .add(egui::Slider::new(&mut self.s.gate_thresh_db, -15.0..=15.0).text("gate sensitivity (SNR dB)"))
                     .on_hover_text("Lower = opens more easily for quiet voices. Raise if noise still slips through.")
                     .changed();
             }
-            changed |= ui.checkbox(&mut self.s.autostart, "Start automatically when QuietMic opens").changed();
+
+            ui.horizontal(|ui| {
+                restart |= ui
+                    .checkbox(&mut self.s.monitor, "Hear myself")
+                    .on_hover_text("Play the cleaned voice to your headphones so you can test the settings.")
+                    .changed();
+                if self.s.monitor {
+                    let cur = self.s.monitor_device.clone().unwrap_or_else(|| "Default speakers".into());
+                    egui::ComboBox::from_id_source("mon").width(220.0).selected_text(cur).show_ui(ui, |ui| {
+                        restart |= ui.selectable_value(&mut self.s.monitor_device, None, "Default speakers").changed();
+                        for n in &self.outputs {
+                            if engine::is_virtual_cable(n) {
+                                continue;
+                            }
+                            restart |= ui
+                                .selectable_value(&mut self.s.monitor_device, Some(n.clone()), n)
+                                .changed();
+                        }
+                    });
+                }
+            });
+            if self.s.monitor {
+                ui.small("Use headphones, or your speakers will feed back into the mic.");
+            }
+
+            ui.collapsing("Startup", |ui| {
+                changed |= ui.checkbox(&mut self.s.autostart, "Turn on automatically when QuietMic opens").changed();
+                if ui.checkbox(&mut self.s.run_at_login, "Open QuietMic when Windows starts (minimized)").changed() {
+                    changed = true;
+                    login_changed = true;
+                }
+            });
 
             ui.separator();
             meter(ui, "Mic in", self.in_meter);
@@ -209,36 +368,73 @@ impl eframe::App for App {
             ui.add_space(4.0);
 
             let status = self.shared.status();
+            let load = self.shared.load();
             ui.label(format!(
                 "Status: {status}   ·   voice SNR {:.0} dB   ·   CPU {:.0}% of a core",
-                self.shared.lsnr().min(40.0),
-                self.shared.load() * 100.0
+                self.shared.lsnr().clamp(-15.0, 40.0),
+                load * 100.0
             ));
+            if self.engine.is_some() && load > 0.8 {
+                ui.colored_label(
+                    egui::Color32::LIGHT_RED,
+                    "Your CPU is barely keeping up — close heavy apps or expect crackles.",
+                );
+            }
             if let Some(e) = &self.engine {
                 ui.small(e.info.as_str());
             }
             if let Some(err) = &self.error {
                 ui.colored_label(egui::Color32::LIGHT_RED, err.as_str());
             }
+            if let Some(n) = &self.note {
+                ui.small(n.as_str());
+            }
         });
 
+        if toggle_run {
+            if self.engine.is_some() || self.retry_at.is_some() {
+                self.want_running = false;
+                self.stop();
+            } else {
+                self.want_running = true;
+                self.start();
+            }
+        }
+        if login_changed {
+            self.note = match platform::set_run_at_login(self.s.run_at_login) {
+                Ok(()) => None,
+                Err(e) => {
+                    self.s.run_at_login = !self.s.run_at_login;
+                    Some(format!("Couldn't change startup setting: {e}"))
+                }
+            };
+        }
         if changed || restart {
             self.push_settings();
             save_settings(&self.s);
         }
-        if restart && self.engine.is_some() {
+        if restart && self.want_running {
             self.start();
         }
     }
 }
 
 fn main() -> eframe::Result<()> {
+    let Some(lock) = platform::single_instance() else {
+        // Another QuietMic is already running; two copies would fight over the cable.
+        return Ok(());
+    };
+    let minimized = std::env::args().any(|a| a == "--minimized");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([470.0, 460.0])
-            .with_min_inner_size([420.0, 380.0])
+            .with_inner_size([500.0, 600.0])
+            .with_min_inner_size([440.0, 420.0])
             .with_title("QuietMic"),
         ..Default::default()
     };
-    eframe::run_native("QuietMic", options, Box::new(|_cc| Box::new(App::new())))
+    eframe::run_native(
+        "QuietMic",
+        options,
+        Box::new(move |_cc| Box::new(App::new(minimized, Some(lock)))),
+    )
 }
