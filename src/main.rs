@@ -51,7 +51,7 @@ impl Default for Settings {
             gate: false,
             gate_thresh_db: -5.0,
             keyboard_mode: true,
-            click_duck_db: 18.0,
+            click_duck_db: 30.0,
             click_sensitivity: 0.5,
             volume_db: 0.0,
             monitor: false,
@@ -325,7 +325,7 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 changed |= ui
                     .checkbox(&mut self.s.keyboard_mode, "⌨ Keyboard & mouse mode")
-                    .on_hover_text("Clicks can never open your mic on their own, and clicks while you talk are turned down. Looks 30 ms ahead so words aren't cut off (adds 30 ms delay).")
+                    .on_hover_text("Removes key and mouse clicks before the AI hears them, and clicks can never open your mic on their own. Looks ahead so words aren't cut off (adds about 40 ms delay).")
                     .changed();
                 if (self.s.keyboard_mode || self.s.gate) && self.engine.is_some() && self.s.enabled {
                     let (c, t) = if self.shared.gate_open() {
@@ -338,8 +338,8 @@ impl eframe::App for App {
             });
             if self.s.keyboard_mode {
                 changed |= ui
-                    .add(egui::Slider::new(&mut self.s.click_duck_db, 0.0..=24.0).text("click removal while talking (dB)").step_by(1.0))
-                    .on_hover_text("How much a click is turned down when it happens while you're speaking. 0 = off.")
+                    .add(egui::Slider::new(&mut self.s.click_duck_db, 0.0..=40.0).text("click removal (dB)").step_by(1.0))
+                    .on_hover_text("How strongly each detected click is removed before the AI hears it. 0 = off.")
                     .changed();
                 changed |= ui
                     .add(egui::Slider::new(&mut self.s.click_sensitivity, 0.0..=1.0).text("click detection sensitivity"))

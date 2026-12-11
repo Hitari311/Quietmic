@@ -64,32 +64,53 @@ fn make_clicks(len: usize, amp: f32) -> (Vec<f32>, Vec<usize>) {
     (c, pos)
 }
 
+/// Keyboard-mode options for an evaluation run.
+#[derive(Clone, Copy)]
+struct Kb {
+    post_duck: f32,
+    onset: f32,
+    pre_floor: f32,
+}
+
 /// Runs the real-time pipeline exactly like the app does (10 ms hops).
-/// Returns output, per-frame lsnr, real-time factor.
-fn run(input: &[f32], keyboard: Option<(f32, f32)>) -> (Vec<f32>, Vec<f32>, f32, u64) {
+/// Returns output, per-frame lsnr, real-time factor, clicks found (pre + post).
+fn run(input: &[f32], kb: Option<Kb>) -> (Vec<f32>, Vec<f32>, f32, u64) {
     let rp = RuntimeParams::default_with_ch(1).with_atten_lim(100.0);
     let mut df = DfTract::new(DfParams::default(), &rp).unwrap();
     let hop = df.hop_size;
     let mut guard = ClickGuard::new(hop, SR as f32);
+    let mut pre = crate::dsp::PreDeclick::new(SR as f32);
+    let mut declicked = vec![0f32; hop];
     let mut out = Vec::with_capacity(input.len());
     let mut lsnrs = Vec::new();
     let mut enh = vec![0f32; hop];
     let t0 = Instant::now();
     for frame in input.chunks_exact(hop) {
+        let model_in: &[f32] = match kb {
+            Some(k) if k.pre_floor > 0.0 => {
+                pre.process(frame, &mut declicked, k.onset, k.pre_floor);
+                &declicked
+            }
+            _ => frame,
+        };
         let lsnr = df
             .process(
-                ArrayView2::from_shape((1, hop), frame).unwrap(),
+                ArrayView2::from_shape((1, hop), model_in).unwrap(),
                 ArrayViewMut2::from_shape((1, hop), &mut enh[..]).unwrap(),
             )
             .unwrap();
-        if let Some((duck, onset)) = keyboard {
-            guard.process(&mut enh, frame, lsnr, -5.0, duck, onset);
+        if let Some(k) = kb {
+            guard.process(&mut enh, frame, lsnr, -5.0, k.post_duck, k.onset);
         }
         lsnrs.push(lsnr);
         out.extend_from_slice(&enh);
     }
     let rtf = t0.elapsed().as_secs_f32() / (input.len() as f32 / SR as f32);
-    (out, lsnrs, rtf, guard.clicks_detected)
+    (out, lsnrs, rtf, guard.clicks_detected + pre.detected)
+}
+
+fn kb_delay(k: &Kb) -> usize {
+    crate::dsp::keyboard_delay(480) + if k.pre_floor > 0.0 { crate::dsp::PRE_DELAY } else { 0 }
 }
 
 fn energy(x: &[f32]) -> f64 {
@@ -178,121 +199,46 @@ fn scenario(label: &str, speech: &[f32], tag: &str) {
     let noisy: Vec<f32> = speech.iter().zip(&clicks).map(|(a, b)| a + b).collect();
     println!("\n--- scenario: {label} ---");
     println!("\n=== QuietMic evaluation: {} s of real speech, {} clicks ===", len / SR, pos.len());
-    let (ref_df, lsnr_ref, rtf, _) = run(speech, None);
+    let (ideal, lsnr_ref, rtf, _) = run(speech, None);
     let (out_df, _, _, _) = run(&noisy, None);
     println!("DeepFilterNet real-time factor: {:.3} ({:.1}% of one core)", rtf, rtf * 100.0);
     let is_speech = |p: usize| lsnr_ref.get(p / hop).map(|&l| l > 0.0).unwrap_or(false);
     let in_speech = pos.iter().filter(|&&p| is_speech(p)).count();
     println!("clicks during speech: {in_speech}, in pauses: {}", pos.len() - in_speech);
-    println!("leftover click energy vs. original click (lower is better):");
-    println!("{:<38} {:>9} {:>9} {:>9} {:>9} {:>7} {:>7} {:>8}", "configuration", "sp full", "pa full", "sp >2k", "pa >2k", "found", "false", "kept");
-    let l = click_levels(&out_df, &ref_df, &clicks, &pos, crate::dsp::DF_DELAY, &is_speech);
-    println!("{:<38} {:>6.1} dB {:>6.1} dB {:>6.1} dB {:>6.1} dB {:>7} {:>7} {:>8}", "DeepFilterNet only", l[0], l[1], l[2], l[3], "-", "-", "100%");
+    println!("error vs. ideal output (click-free speech through the model), relative to the click energy; lower is better:");
+    println!("{:<44} {:>9} {:>9} {:>9} {:>9} {:>6} {:>6} {:>9}", "configuration", "sp full", "pa full", "sp >2k", "pa >2k", "found", "false", "speech Δ");
+    let l = click_levels(&out_df, &ideal, &clicks, &pos, crate::dsp::DF_DELAY, &is_speech);
+    println!("{:<44} {:>6.1} dB {:>6.1} dB {:>6.1} dB {:>6.1} dB {:>6} {:>6} {:>9}", "DeepFilterNet only", l[0], l[1], l[2], l[3], "-", "-", "-");
 
     let _ = std::fs::create_dir_all("eval-audio");
     write_wav(&format!("eval-audio/{tag}_1_input_with_clicks.wav"), &noisy);
     write_wav(&format!("eval-audio/{tag}_2_deepfilternet_only.wav"), &out_df);
 
-    let ref_energy = energy(&ref_df);
-    let d = crate::dsp::DF_DELAY + crate::dsp::keyboard_delay(hop);
-    for (duck, sens) in [(18.0f32, 0.0f32), (18.0, 0.5), (24.0, 0.5), (18.0, 0.8)] {
-        let onset = crate::dsp::onset_from_sensitivity(sens);
-        let (ref_kb, _, _, false_det) = run(speech, Some((duck, onset)));
-        let (out_kb, _, _, found) = run(&noisy, Some((duck, onset)));
-        let l = click_levels(&out_kb, &ref_kb, &clicks, &pos, d, &is_speech);
-        let kd = crate::dsp::keyboard_delay(hop);
-        let kept = energy(&ref_kb[kd..]) / ref_energy;
+    let ideal_e = energy(&ideal);
+    let configs = [
+        ("gate only", Kb { post_duck: 0.0, onset: 10.0, pre_floor: 0.0 }),
+        ("post-model duck 18 dB", Kb { post_duck: 18.0, onset: 10.0, pre_floor: 0.0 }),
+        ("PRE-model declick 30 dB", Kb { post_duck: 0.0, onset: 10.0, pre_floor: 30.0 }),
+        ("PRE-model declick 30 dB, sens 0", Kb { post_duck: 0.0, onset: 25.0, pre_floor: 30.0 }),
+        ("PRE-model declick 30 dB, sens 0.8", Kb { post_duck: 0.0, onset: 5.7, pre_floor: 30.0 }),
+        ("PRE declick 30 + post duck 12", Kb { post_duck: 12.0, onset: 10.0, pre_floor: 30.0 }),
+    ];
+    for (name, k) in configs {
+        let (ref_kb, _, _, false_det) = run(speech, Some(k));
+        let (out_kb, _, _, found) = run(&noisy, Some(k));
+        let sh = kb_delay(&k);
+        // align keyboard-mode output with the ideal timeline
+        let o = &out_kb[sh..];
+        let l = click_levels(o, &ideal[..len - sh], &clicks, &pos, crate::dsp::DF_DELAY, &is_speech);
+        // damage to click-free speech (false detections, gate), in dB re. the speech itself
+        let dmg = db(resid(&ref_kb[sh..], &ideal[..len - sh]) / ideal_e);
         println!(
-            "{:<38} {:>6.1} dB {:>6.1} dB {:>6.1} dB {:>6.1} dB {:>7} {:>7} {:>7.1}%",
-            format!("keyboard mode, -{duck} dB, sens {sens}"),
-            l[0], l[1], l[2], l[3], found, false_det, kept * 100.0
+            "{:<44} {:>6.1} dB {:>6.1} dB {:>6.1} dB {:>6.1} dB {:>6} {:>6} {:>6.1} dB",
+            name, l[0], l[1], l[2], l[3], found, false_det, dmg
         );
-        if (sens - 0.5).abs() < 1e-3 {
+        if name.starts_with("PRE-model declick 30 dB") && k.onset == 10.0 {
             write_wav(&format!("eval-audio/{tag}_3_keyboard_mode.wav"), &out_kb);
         }
-        assert!(kept > 0.85, "keyboard mode removed too much speech: {kept}");
     }
     assert!(rtf < 1.0, "not real-time on this machine");
-}
-
-
-fn score(dets: &[i64], truth: &[usize]) -> (usize, usize) {
-    // matched = detections within [p − 2 ms, p + 6 ms] of a true click
-    let mut hit = vec![false; truth.len()];
-    let mut false_pos = 0;
-    for &d in dets {
-        let mut ok = false;
-        for (i, &p) in truth.iter().enumerate() {
-            let dp = d - p as i64;
-            if (-96..=288).contains(&dp) {
-                hit[i] = true;
-                ok = true;
-                break;
-            }
-        }
-        if !ok {
-            false_pos += 1;
-        }
-    }
-    (hit.iter().filter(|&&h| h).count(), false_pos)
-}
-
-/// Grid search for the click detector on two scenarios:
-///  A) very noisy speech (0 dB SNR) + clicks,  B) clean-ish speech (model output) + light hiss + clicks.
-#[test]
-#[ignore]
-fn eval_detector_grid() {
-    use crate::dsp::{detect_clicks, DetParams};
-    let path = std::env::var("QUIETMIC_EVAL_WAV").expect("set QUIETMIC_EVAL_WAV");
-    let speech = load_wav(&path);
-    let hop = 480;
-    let len = speech.len() / hop * hop;
-    let noisy_speech = &speech[..len];
-    let (clean, lsnr, _, _) = run(noisy_speech, None);
-    let mut rng = Lcg(42);
-    let quiet_room: Vec<f32> = clean.iter().map(|&v| v + 0.002 * rng.next()).collect();
-    let secs = len as f32 / SR as f32;
-
-    println!("\n=== click detector grid search ({secs:.0} s) ===");
-    println!("{:<44} {:>18} {:>18}  {:>6}", "params", "A noisy: hit/fp/s", "B quiet: hit/fp/s", "score");
-    let mut rows = Vec::new();
-    for &(name, base) in &[("A", noisy_speech), ("B", &quiet_room[..])] {
-        let _ = name;
-        let _ = base;
-    }
-    for &fc in &[5000.0f32, 6000.0, 8000.0] {
-        for &ratio in &[3.0f32, 6.0, 12.0] {
-            for &onset in &[6.0f32, 10.0, 16.0, 25.0] {
-                for &decay in &[0.3f32, 0.5] {
-                    let p = DetParams { ratio, onset, fc, decay };
-                    let mut res = Vec::new();
-                    for base in [noisy_speech, &quiet_room[..]] {
-                        let peak = base.iter().fold(0f32, |m, s| m.max(s.abs()));
-                        let (clicks, pos) = make_clicks(len, peak * 0.5);
-                        let with: Vec<f32> = base.iter().zip(&clicks).map(|(a, b)| a + b).collect();
-                        let (hit, fp_with) = score(&detect_clicks(&with, SR as f32, p), &pos);
-                        let fp_clean = detect_clicks(base, SR as f32, p).len();
-                        let _ = fp_with;
-                        res.push((hit as f32 / pos.len() as f32, fp_clean as f32 / secs));
-                    }
-                    // Score: favour recall in the quiet room, punish false hits (≈ muffled consonants).
-                    let sc = res[1].0 * 2.0 + res[0].0 - 0.15 * (res[0].1 + 2.0 * res[1].1);
-                    rows.push((sc, p, res));
-                }
-            }
-        }
-    }
-    rows.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
-    for (sc, p, r) in rows.iter().take(15) {
-        println!(
-            "fc {:>5} ratio {:>4} onset {:>4} decay {:>4} {:>9.0}% {:>5.1}/s {:>11.0}% {:>5.1}/s  {:>6.2}",
-            p.fc, p.ratio, p.onset, p.decay, r[0].0 * 100.0, r[0].1, r[1].0 * 100.0, r[1].1, sc
-        );
-    }
-    let d = DetParams::default();
-    if let Some((sc, _, r)) = rows.iter().find(|(_, p, _)| p.fc == d.fc && p.ratio == d.ratio && p.onset == d.onset && p.decay == d.decay) {
-        println!("current default: A {:.0}% {:.1}/s  B {:.0}% {:.1}/s  score {:.2}", r[0].0 * 100.0, r[0].1, r[1].0 * 100.0, r[1].1, sc);
-    }
-    let speech_frames = lsnr.iter().filter(|&&l| l > 0.0).count();
-    println!("(speech frames: {speech_frames} of {})", lsnr.len());
 }

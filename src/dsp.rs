@@ -206,6 +206,7 @@ pub(crate) struct ClickDetector {
     pending: Option<(i64, f32, u32)>,
     pos: i64,
     last_click: i64,
+    confirm: u32,
 }
 
 const BLOCK: usize = 48; // 1 ms at 48 kHz
@@ -225,6 +226,7 @@ impl ClickDetector {
             pending: None,
             pos: 0,
             last_click: i64::MIN / 2,
+            confirm: CONFIRM_BLOCKS,
         }
     }
 
@@ -251,7 +253,7 @@ impl ClickDetector {
                     }
                     self.last_click = p;
                     self.pending = None;
-                } else if seen >= CONFIRM_BLOCKS {
+                } else if seen >= self.confirm {
                     self.pending = None; // sustained: a consonant, not a click
                 } else {
                     self.pending = Some((p, peak.max(e), seen + 1));
@@ -281,6 +283,77 @@ pub fn detect_clicks(x: &[f32], sr: f32, p: DetParams) -> Vec<i64> {
         d.feed(chunk, p.onset, &mut out);
     }
     out.into_iter().collect()
+}
+
+/// Delay the pre-declicker adds before the model (10 ms).
+pub const PRE_DELAY: usize = 480;
+const PRE_CONFIRM_BLOCKS: u32 = 7;
+const PRE_BEFORE: i64 = 48; // 1 ms before the click onset
+const PRE_AFTER: i64 = 336; // 7 ms after
+const PRE_RAMP: i64 = 24;
+
+/// Removes key/mouse clicks from the raw mic *before* DeepFilterNet hears them.
+/// (When the model hears a click in the middle of a word it briefly mangles the voice around it,
+/// which is much more audible than the click; removing the click first prevents that.)
+/// Clicks are detected at 1 ms resolution, confirmed within 7 ms, and their high band (> 2 kHz)
+/// is cross-faded out with a linear-phase filter. Adds `PRE_DELAY` samples of latency.
+pub struct PreDeclick {
+    det: ClickDetector,
+    clicks: VecDeque<i64>,
+    line: VecDeque<f32>,
+    fir: FirLowPass,
+    out_pos: i64,
+    pub detected: u64,
+}
+
+impl PreDeclick {
+    pub fn new(sr: f32) -> Self {
+        let mut det = ClickDetector::new(sr, DetParams::default());
+        det.confirm = PRE_CONFIRM_BLOCKS;
+        let mut line = VecDeque::with_capacity(PRE_DELAY);
+        line.extend(std::iter::repeat(0.0).take(PRE_DELAY - FIR_DELAY));
+        Self { det, clicks: VecDeque::new(), line, fir: FirLowPass::new(2000.0, sr), out_pos: -(PRE_DELAY as i64), detected: 0 }
+    }
+
+    /// `out` receives `input` delayed by `PRE_DELAY` samples with clicks removed.
+    /// `floor_db`: how much of the click band is removed (e.g. 30).
+    pub fn process(&mut self, input: &[f32], out: &mut [f32], onset: f32, floor_db: f32) {
+        let before = self.clicks.len();
+        self.det.feed(input, onset, &mut self.clicks);
+        self.detected += (self.clicks.len() - before) as u64;
+        let floor = 10f32.powf(-floor_db.max(0.0) / 20.0);
+        for (x, o) in input.iter().zip(out.iter_mut()) {
+            self.line.push_back(*x);
+            let y0 = self.line.pop_front().unwrap_or(0.0);
+            let t = self.out_pos;
+            while let Some(&c) = self.clicks.front() {
+                if c + PRE_AFTER + PRE_RAMP < t {
+                    self.clicks.pop_front();
+                } else {
+                    break;
+                }
+            }
+            let mut w = 0f32;
+            for &c in self.clicks.iter() {
+                if c - PRE_BEFORE - PRE_RAMP > t {
+                    break;
+                }
+                let d = t - c;
+                let wi = if d < -PRE_BEFORE {
+                    1.0 - (-PRE_BEFORE - d) as f32 / PRE_RAMP as f32
+                } else if d <= PRE_AFTER {
+                    1.0
+                } else {
+                    1.0 - (d - PRE_AFTER) as f32 / PRE_RAMP as f32
+                };
+                w = w.max(wi.clamp(0.0, 1.0));
+            }
+            let k = (1.0 - floor) * w;
+            let (dry, low) = self.fir.tick(y0, k > 0.0);
+            *o = dry + (low - dry) * k;
+            self.out_pos += 1;
+        }
+    }
 }
 
 /// "Keyboard mode": a look-ahead voice gate + click remover.
@@ -390,7 +463,9 @@ impl ClickGuard {
     ) -> bool {
         // 1) click detection on the raw mic; positions mapped into model-output time.
         let before = self.clicks.len();
-        self.det.feed(raw, click_onset, &mut self.clicks);
+        if duck_db > 0.0 {
+            self.det.feed(raw, click_onset, &mut self.clicks);
+        }
         for c in self.clicks.iter_mut().skip(before) {
             *c += self.model_delay;
         }
@@ -681,5 +756,43 @@ mod tests {
         let i_e = energy(&ins[31 * HOP..44 * HOP]);
         let o_e = energy(&outs[31 * HOP + d..44 * HOP + d]);
         assert!(o_e / i_e > 0.95, "sibilant ducked: {}", o_e / i_e);
+    }
+
+    #[test]
+    fn pre_declick_removes_clicks_and_is_transparent_elsewhere() {
+        let mut d = PreDeclick::new(48_000.0);
+        let mut rng = Lcg(5);
+        let (mut ins, mut clean, mut outs) = (Vec::new(), Vec::new(), Vec::new());
+        let mut cpos = Vec::new();
+        for f in 0..100 {
+            let mut v = vec![0f32; HOP];
+            voice(f * HOP, &mut v);
+            clean.extend_from_slice(&v);
+            if f > 20 && f % 10 == 0 {
+                add_click(&mut rng, &mut v, 100);
+                cpos.push(f * HOP + 100);
+            }
+            ins.extend_from_slice(&v);
+            let mut o = vec![0f32; HOP];
+            d.process(&v, &mut o, DEFAULT_ONSET, 30.0);
+            outs.extend_from_slice(&o);
+        }
+        assert_eq!(d.detected as usize, cpos.len(), "all clicks found");
+        let (mut ce, mut re) = (0f32, 0f32);
+        for &p in &cpos {
+            let r = p..p + 480;
+            ce += ins[r.clone()].iter().zip(&clean[r.clone()]).map(|(a, b)| (a - b) * (a - b)).sum::<f32>();
+            re += outs[r.start + PRE_DELAY..r.end + PRE_DELAY].iter().zip(&clean[r]).map(|(a, b)| (a - b) * (a - b)).sum::<f32>();
+        }
+        println!("pre-declick residual: {:.1} dB", 10.0 * (re / ce).log10());
+        assert!(re / ce < 0.15, "residual {}", re / ce);
+        // bit-exact (delayed) far from clicks
+        let f = 25;
+        let diff = outs[f * HOP + PRE_DELAY..(f + 1) * HOP + PRE_DELAY]
+            .iter()
+            .zip(&ins[f * HOP..(f + 1) * HOP])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(diff < 1e-6, "{diff}");
     }
 }

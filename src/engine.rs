@@ -16,7 +16,7 @@ use df::tract::{DfParams, DfTract, RuntimeParams};
 use ndarray::{ArrayView2, ArrayViewMut2};
 use rtrb::{Consumer, Producer, RingBuffer};
 
-use crate::dsp::{ClickGuard, Gate, Limiter};
+use crate::dsp::{ClickGuard, Gate, Limiter, PreDeclick};
 use crate::resample::Resampler;
 
 const MODEL_SR: u32 = 48_000;
@@ -74,7 +74,7 @@ impl Shared {
         st(&s.atten_db, 100.0);
         st(&s.gate_thresh_db, -5.0);
         st(&s.volume, 1.0);
-        st(&s.click_duck_db, 12.0);
+        st(&s.click_duck_db, 30.0);
         st(&s.click_onset, crate::dsp::DEFAULT_ONSET);
         Arc::new(s)
     }
@@ -493,6 +493,8 @@ fn dsp_loop(
 
     let mut gate = Gate::new(frame_secs);
     let mut guard = ClickGuard::new(hop, MODEL_SR as f32);
+    let mut pre = PreDeclick::new(MODEL_SR as f32);
+    let mut declicked = vec![0f32; hop];
     let mut kb_was = false;
     let mut limiter = Limiter::new();
     let mut load_avg = 0.0f32;
@@ -535,9 +537,22 @@ fn dsp_loop(
             let enabled = shared.enabled.load(Ordering::Relaxed);
 
             let in_pk = frame.iter().fold(0f32, |m, s| m.max(s.abs()));
+            // Keyboard mode = remove clicks before the model + look-ahead voice gate after it.
+            let kb = enabled && shared.keyboard_mode.load(Ordering::Relaxed);
+            if kb != kb_was {
+                guard.reset();
+                pre = PreDeclick::new(MODEL_SR as f32);
+                kb_was = kb;
+            }
             let t0 = Instant::now();
+            let model_in: &[f32] = if kb {
+                pre.process(frame, &mut declicked, ld(&shared.click_onset), ld(&shared.click_duck_db));
+                &declicked
+            } else {
+                frame
+            };
             // Always run the model so its internal state stays warm: toggling ON is instant.
-            let noisy = ArrayView2::from_shape((1, hop), frame)?;
+            let noisy = ArrayView2::from_shape((1, hop), model_in)?;
             let enh = ArrayViewMut2::from_shape((1, hop), &mut enhanced[..])?;
             let lsnr = df.process(noisy, enh)?;
             if !enabled {
@@ -547,15 +562,9 @@ fn dsp_loop(
             load_avg = load_avg * 0.95 + load * 0.05;
 
             // Optional gate: fully mutes when the model hears no speech (Krisp-like dead air).
-            // Keyboard mode = look-ahead gate + click ducking (adds 30 ms latency).
-            let kb = enabled && shared.keyboard_mode.load(Ordering::Relaxed);
-            if kb != kb_was {
-                guard.reset();
-                kb_was = kb;
-            }
             let thresh = ld(&shared.gate_thresh_db);
             let open = if kb {
-                guard.process(&mut enhanced, frame, lsnr, thresh, ld(&shared.click_duck_db), ld(&shared.click_onset))
+                guard.process(&mut enhanced, frame, lsnr, thresh, 0.0, ld(&shared.click_onset))
             } else {
                 let gate_on = enabled && shared.gate.load(Ordering::Relaxed);
                 gate.process(&mut enhanced, lsnr, gate_on, thresh)
