@@ -326,6 +326,12 @@ impl PreDeclick {
     }
 
     /// `out` receives `input` delayed by `PRE_DELAY` samples with clicks removed.
+    /// Replace the detector settings (used by the evaluation to compare variants).
+    pub fn set_detector(&mut self, p: DetParams, sr: f32) {
+        self.det = ClickDetector::new(sr, p);
+        self.det.confirm = PRE_CONFIRM_BLOCKS;
+    }
+
     /// `floor_db`: how much of the click band is removed (e.g. 30).
     /// `active`: false = detect but pass audio through untouched (e.g. while nobody is talking,
     /// where the model already removes clicks very well on its own).

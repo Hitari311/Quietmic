@@ -247,176 +247,178 @@ impl eframe::App for App {
         let mut login_changed = false;
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("QuietMic");
-                ui.label("AI noise suppression");
-            });
-            ui.add_space(6.0);
-
-            egui::Grid::new("devices").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                ui.label("Microphone");
-                let cur = self.s.input.clone().unwrap_or_else(|| "System default".into());
-                egui::ComboBox::from_id_source("in").width(320.0).selected_text(cur).show_ui(ui, |ui| {
-                    restart |= ui.selectable_value(&mut self.s.input, None, "System default").changed();
-                    for n in &self.inputs {
-                        if n.to_lowercase().contains("cable output") {
-                            continue; // don't feed the cable back into itself
-                        }
-                        restart |= ui.selectable_value(&mut self.s.input, Some(n.clone()), n).changed();
-                    }
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading("QuietMic");
+                    ui.label("AI noise suppression");
                 });
-                ui.end_row();
+                ui.add_space(6.0);
 
-                ui.label("Send to");
-                let cur = self.s.output.clone().unwrap_or_else(|| "— pick CABLE Input —".into());
-                egui::ComboBox::from_id_source("out").width(320.0).selected_text(cur).show_ui(ui, |ui| {
-                    for n in &self.outputs {
-                        restart |= ui.selectable_value(&mut self.s.output, Some(n.clone()), n).changed();
-                    }
-                });
-                ui.end_row();
-            });
-
-            if ui.small_button("⟳ Refresh devices").clicked() {
-                self.inputs = engine::input_names();
-                self.outputs = engine::output_names();
-                if self.s.output.is_none() {
-                    self.s.output = engine::guess_cable_output();
-                    restart = self.s.output.is_some();
-                }
-            }
-
-            let out_is_cable = self.s.output.as_deref().map_or(false, engine::is_virtual_cable);
-            if !out_is_cable {
-                ui.colored_label(
-                    egui::Color32::from_rgb(230, 170, 60),
-                    "Install VB-Audio Virtual Cable (free), pick \"CABLE Input\" above,\nthen choose \"CABLE Output\" as the microphone in Discord.",
-                );
-                if ui.link("Download VB-Cable").clicked() {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab("https://vb-audio.com/Cable/"));
-                }
-            } else if engine::default_output_name().as_deref() == self.s.output.as_deref() {
-                ui.colored_label(
-                    egui::Color32::from_rgb(230, 170, 60),
-                    "\"CABLE Input\" is your Windows default speaker, so you won't hear\nother sounds. Set your real speakers/headphones as default in Windows.",
-                );
-            }
-
-            ui.separator();
-            ui.horizontal(|ui| {
-                let running = self.engine.is_some();
-                let label = if running || self.retry_at.is_some() { "■ Stop" } else { "▶ Start" };
-                if ui.add_sized([110.0, 32.0], egui::Button::new(label)).clicked() {
-                    toggle_run = true;
-                }
-                let label = if self.s.enabled { "🔇 Noise suppression ON" } else { "Noise suppression OFF" };
-                changed |= ui.toggle_value(&mut self.s.enabled, label).changed();
-            });
-
-            ui.add_space(4.0);
-            changed |= ui
-                .add(egui::Slider::new(&mut self.s.strength_db, 6.0..=100.0).text("strength (dB)").step_by(1.0))
-                .on_hover_text("How much noise is removed. 100 = everything that isn't voice (Krisp-like). Lower keeps some room sound and can sound more natural.")
-                .changed();
-            changed |= ui
-                .add(egui::Slider::new(&mut self.s.volume_db, -12.0..=12.0).text("output volume (dB)").step_by(0.5))
-                .on_hover_text("Make your voice louder or quieter. A limiter stops it from ever clipping.")
-                .changed();
-            ui.horizontal(|ui| {
-                changed |= ui
-                    .checkbox(&mut self.s.keyboard_mode, "⌨ Keyboard & mouse mode")
-                    .on_hover_text("Removes key and mouse clicks before the AI hears them, and clicks can never open your mic on their own. Looks ahead so words aren't cut off (adds about 40 ms delay).")
-                    .changed();
-                if (self.s.keyboard_mode || self.s.gate) && self.engine.is_some() && self.s.enabled {
-                    let (c, t) = if self.shared.gate_open() {
-                        (egui::Color32::from_rgb(70, 180, 100), "● mic open")
-                    } else {
-                        (egui::Color32::GRAY, "● muted (no voice)")
-                    };
-                    ui.colored_label(c, t);
-                }
-            });
-            if self.s.keyboard_mode {
-                changed |= ui
-                    .add(egui::Slider::new(&mut self.s.click_duck_db, 0.0..=40.0).text("click removal (dB)").step_by(1.0))
-                    .on_hover_text("How strongly each detected click is removed before the AI hears it. 0 = off.")
-                    .changed();
-                changed |= ui
-                    .add(egui::Slider::new(&mut self.s.click_sensitivity, 0.0..=1.0).text("click detection sensitivity"))
-                    .on_hover_text("Higher catches softer clicks but may slightly dull sharp consonants like \"t\" and \"k\".")
-                    .changed();
-            } else {
-                changed |= ui
-                    .checkbox(&mut self.s.gate, "Full silence between words")
-                    .on_hover_text("Mutes the mic completely when the model hears no speech.")
-                    .changed();
-            }
-            if self.s.gate || self.s.keyboard_mode {
-                changed |= ui
-                    .add(egui::Slider::new(&mut self.s.gate_thresh_db, -15.0..=15.0).text("voice sensitivity (SNR dB)"))
-                    .on_hover_text("Lower = opens more easily for quiet voices. Raise if noise still slips through.")
-                    .changed();
-            }
-
-            ui.horizontal(|ui| {
-                restart |= ui
-                    .checkbox(&mut self.s.monitor, "Hear myself")
-                    .on_hover_text("Play the cleaned voice to your headphones so you can test the settings.")
-                    .changed();
-                if self.s.monitor {
-                    let cur = self.s.monitor_device.clone().unwrap_or_else(|| "Default speakers".into());
-                    egui::ComboBox::from_id_source("mon").width(220.0).selected_text(cur).show_ui(ui, |ui| {
-                        restart |= ui.selectable_value(&mut self.s.monitor_device, None, "Default speakers").changed();
-                        for n in &self.outputs {
-                            if engine::is_virtual_cable(n) {
-                                continue;
+                egui::Grid::new("devices").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+                    ui.label("Microphone");
+                    let cur = self.s.input.clone().unwrap_or_else(|| "System default".into());
+                    egui::ComboBox::from_id_source("in").width(320.0).selected_text(cur).show_ui(ui, |ui| {
+                        restart |= ui.selectable_value(&mut self.s.input, None, "System default").changed();
+                        for n in &self.inputs {
+                            if n.to_lowercase().contains("cable output") {
+                                continue; // don't feed the cable back into itself
                             }
-                            restart |= ui
-                                .selectable_value(&mut self.s.monitor_device, Some(n.clone()), n)
-                                .changed();
+                            restart |= ui.selectable_value(&mut self.s.input, Some(n.clone()), n).changed();
                         }
                     });
+                    ui.end_row();
+
+                    ui.label("Send to");
+                    let cur = self.s.output.clone().unwrap_or_else(|| "— pick CABLE Input —".into());
+                    egui::ComboBox::from_id_source("out").width(320.0).selected_text(cur).show_ui(ui, |ui| {
+                        for n in &self.outputs {
+                            restart |= ui.selectable_value(&mut self.s.output, Some(n.clone()), n).changed();
+                        }
+                    });
+                    ui.end_row();
+                });
+
+                if ui.small_button("⟳ Refresh devices").clicked() {
+                    self.inputs = engine::input_names();
+                    self.outputs = engine::output_names();
+                    if self.s.output.is_none() {
+                        self.s.output = engine::guess_cable_output();
+                        restart = self.s.output.is_some();
+                    }
+                }
+
+                let out_is_cable = self.s.output.as_deref().map_or(false, engine::is_virtual_cable);
+                if !out_is_cable {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(230, 170, 60),
+                        "Install VB-Audio Virtual Cable (free), pick \"CABLE Input\" above,\nthen choose \"CABLE Output\" as the microphone in Discord.",
+                    );
+                    if ui.link("Download VB-Cable").clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab("https://vb-audio.com/Cable/"));
+                    }
+                } else if engine::default_output_name().as_deref() == self.s.output.as_deref() {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(230, 170, 60),
+                        "\"CABLE Input\" is your Windows default speaker, so you won't hear\nother sounds. Set your real speakers/headphones as default in Windows.",
+                    );
+                }
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let running = self.engine.is_some();
+                    let label = if running || self.retry_at.is_some() { "■ Stop" } else { "▶ Start" };
+                    if ui.add_sized([110.0, 32.0], egui::Button::new(label)).clicked() {
+                        toggle_run = true;
+                    }
+                    let label = if self.s.enabled { "🔇 Noise suppression ON" } else { "Noise suppression OFF" };
+                    changed |= ui.toggle_value(&mut self.s.enabled, label).changed();
+                });
+
+                ui.add_space(4.0);
+                changed |= ui
+                    .add(egui::Slider::new(&mut self.s.strength_db, 6.0..=100.0).text("strength (dB)").step_by(1.0))
+                    .on_hover_text("How much noise is removed. 100 = everything that isn't voice (Krisp-like). Lower keeps some room sound and can sound more natural.")
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(&mut self.s.volume_db, -12.0..=12.0).text("output volume (dB)").step_by(0.5))
+                    .on_hover_text("Make your voice louder or quieter. A limiter stops it from ever clipping.")
+                    .changed();
+                ui.horizontal(|ui| {
+                    changed |= ui
+                        .checkbox(&mut self.s.keyboard_mode, "⌨ Keyboard & mouse mode")
+                        .on_hover_text("Removes key and mouse clicks before the AI hears them, and clicks can never open your mic on their own. Looks ahead so words aren't cut off (adds about 40 ms delay).")
+                        .changed();
+                    if (self.s.keyboard_mode || self.s.gate) && self.engine.is_some() && self.s.enabled {
+                        let (c, t) = if self.shared.gate_open() {
+                            (egui::Color32::from_rgb(70, 180, 100), "● mic open")
+                        } else {
+                            (egui::Color32::GRAY, "● muted (no voice)")
+                        };
+                        ui.colored_label(c, t);
+                    }
+                });
+                if self.s.keyboard_mode {
+                    changed |= ui
+                        .add(egui::Slider::new(&mut self.s.click_duck_db, 0.0..=40.0).text("click removal (dB)").step_by(1.0))
+                        .on_hover_text("How strongly each detected click is removed before the AI hears it. 0 = off.")
+                        .changed();
+                    changed |= ui
+                        .add(egui::Slider::new(&mut self.s.click_sensitivity, 0.0..=1.0).text("click detection sensitivity"))
+                        .on_hover_text("Higher catches softer clicks but may slightly dull sharp consonants like \"t\" and \"k\".")
+                        .changed();
+                } else {
+                    changed |= ui
+                        .checkbox(&mut self.s.gate, "Full silence between words")
+                        .on_hover_text("Mutes the mic completely when the model hears no speech.")
+                        .changed();
+                }
+                if self.s.gate || self.s.keyboard_mode {
+                    changed |= ui
+                        .add(egui::Slider::new(&mut self.s.gate_thresh_db, -15.0..=15.0).text("voice sensitivity (SNR dB)"))
+                        .on_hover_text("Lower = opens more easily for quiet voices. Raise if noise still slips through.")
+                        .changed();
+                }
+
+                ui.horizontal(|ui| {
+                    restart |= ui
+                        .checkbox(&mut self.s.monitor, "Hear myself")
+                        .on_hover_text("Play the cleaned voice to your headphones so you can test the settings.")
+                        .changed();
+                    if self.s.monitor {
+                        let cur = self.s.monitor_device.clone().unwrap_or_else(|| "Default speakers".into());
+                        egui::ComboBox::from_id_source("mon").width(220.0).selected_text(cur).show_ui(ui, |ui| {
+                            restart |= ui.selectable_value(&mut self.s.monitor_device, None, "Default speakers").changed();
+                            for n in &self.outputs {
+                                if engine::is_virtual_cable(n) {
+                                    continue;
+                                }
+                                restart |= ui
+                                    .selectable_value(&mut self.s.monitor_device, Some(n.clone()), n)
+                                    .changed();
+                            }
+                        });
+                    }
+                });
+                if self.s.monitor {
+                    ui.small("Use headphones, or your speakers will feed back into the mic.");
+                }
+
+                ui.collapsing("Startup", |ui| {
+                    changed |= ui.checkbox(&mut self.s.autostart, "Turn on automatically when QuietMic opens").changed();
+                    if ui.checkbox(&mut self.s.run_at_login, "Open QuietMic when Windows starts (minimized)").changed() {
+                        changed = true;
+                        login_changed = true;
+                    }
+                });
+
+                ui.separator();
+                meter(ui, "Mic in", self.in_meter);
+                meter(ui, "Cleaned", self.out_meter);
+                ui.add_space(4.0);
+
+                let status = self.shared.status();
+                let load = self.shared.load();
+                ui.label(format!(
+                    "Status: {status}   ·   voice SNR {:.0} dB   ·   CPU {:.0}% of a core",
+                    self.shared.lsnr().clamp(-15.0, 40.0),
+                    load * 100.0
+                ));
+                if self.engine.is_some() && load > 0.8 {
+                    ui.colored_label(
+                        egui::Color32::LIGHT_RED,
+                        "Your CPU is barely keeping up — close heavy apps or expect crackles.",
+                    );
+                }
+                if let Some(e) = &self.engine {
+                    ui.small(e.info.as_str());
+                }
+                if let Some(err) = &self.error {
+                    ui.colored_label(egui::Color32::LIGHT_RED, err.as_str());
+                }
+                if let Some(n) = &self.note {
+                    ui.small(n.as_str());
                 }
             });
-            if self.s.monitor {
-                ui.small("Use headphones, or your speakers will feed back into the mic.");
-            }
-
-            ui.collapsing("Startup", |ui| {
-                changed |= ui.checkbox(&mut self.s.autostart, "Turn on automatically when QuietMic opens").changed();
-                if ui.checkbox(&mut self.s.run_at_login, "Open QuietMic when Windows starts (minimized)").changed() {
-                    changed = true;
-                    login_changed = true;
-                }
-            });
-
-            ui.separator();
-            meter(ui, "Mic in", self.in_meter);
-            meter(ui, "Cleaned", self.out_meter);
-            ui.add_space(4.0);
-
-            let status = self.shared.status();
-            let load = self.shared.load();
-            ui.label(format!(
-                "Status: {status}   ·   voice SNR {:.0} dB   ·   CPU {:.0}% of a core",
-                self.shared.lsnr().clamp(-15.0, 40.0),
-                load * 100.0
-            ));
-            if self.engine.is_some() && load > 0.8 {
-                ui.colored_label(
-                    egui::Color32::LIGHT_RED,
-                    "Your CPU is barely keeping up — close heavy apps or expect crackles.",
-                );
-            }
-            if let Some(e) = &self.engine {
-                ui.small(e.info.as_str());
-            }
-            if let Some(err) = &self.error {
-                ui.colored_label(egui::Color32::LIGHT_RED, err.as_str());
-            }
-            if let Some(n) = &self.note {
-                ui.small(n.as_str());
-            }
         });
 
         if toggle_run {

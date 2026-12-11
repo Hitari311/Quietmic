@@ -73,6 +73,7 @@ struct Kb {
     cutoff: f32,
     only_speech: bool,
     lf_floor: f32,
+    ratio: f32,
 }
 
 /// Runs the real-time pipeline exactly like the app does (10 ms hops).
@@ -86,6 +87,7 @@ fn run(input: &[f32], kb: Option<Kb>) -> (Vec<f32>, Vec<f32>, f32, u64) {
     let mut recent = [-15f32; 5];
     if let Some(k) = kb {
         pre.lf_floor_db = k.lf_floor;
+        pre.set_detector(crate::dsp::DetParams { ratio: k.ratio, ..Default::default() }, SR as f32);
     }
     let mut declicked = vec![0f32; hop];
     let mut out = Vec::with_capacity(input.len());
@@ -196,12 +198,25 @@ fn eval_keyboard_clicks_on_real_speech() {
     let (clean, _, _, _) = run(noisy_room, None);
     let mut rng = Lcg(42);
     let quiet_room: Vec<f32> = clean.iter().map(|&v| v + 0.002 * rng.next()).collect();
-    if let Ok(tp) = std::env::var("QUIETMIC_EVAL_TYPING") {
-        match std::panic::catch_unwind(|| load_wav(&tp)) {
-            Ok(t) if t.len() > SR => {
-                scenario("REAL TYPING + quiet room", &quiet_room, "real", Some(&t));
+    for (var, label, tag) in [
+        ("QUIETMIC_EVAL_TYPING_HUMAN", "HUMAN TYPING (10 recordings) + quiet room", "human"),
+        ("QUIETMIC_EVAL_TYPING", "GENERATED TYPING (real key samples) + quiet room", "real"),
+    ] {
+        if let Ok(list) = std::env::var(var) {
+            let mut t = Vec::new();
+            for f in list.split(';').filter(|f| !f.is_empty()) {
+                match std::panic::catch_unwind(|| load_wav(f)) {
+                    Ok(x) => {
+                        // normalise each file so quiet recordings still count
+                        let pk = x.iter().fold(0f32, |m, s| m.max(s.abs())).max(1e-6);
+                        t.extend(x.iter().map(|v| v / pk));
+                    }
+                    Err(_) => println!("(could not load {f})"),
+                }
             }
-            _ => println!("(could not load real typing file {tp})"),
+            if t.len() > SR {
+                scenario(label, &quiet_room, tag, Some(&t));
+            }
         }
     }
     scenario("quiet room (clean voice + light hiss)", &quiet_room, "quiet", None);
@@ -262,16 +277,25 @@ fn scenario(label: &str, speech: &[f32], tag: &str, typing: Option<&[f32]>) {
     write_wav(&format!("eval-audio/{tag}_2_deepfilternet_only.wav"), &out_df);
 
     let ideal_e = energy(&ideal);
-    let k = |pre_floor: f32, cutoff: f32, only_speech: bool, onset: f32| Kb { post_duck: 0.0, onset, pre_floor, cutoff, only_speech, lf_floor: 0.0 };
-    let lf = |db: f32| Kb { lf_floor: db, ..k(30.0, crate::dsp::PRE_CUTOFF, false, 10.0) };
+    let k = |pre_floor: f32, cutoff: f32, ratio: f32, onset: f32| Kb {
+        post_duck: 0.0,
+        onset,
+        pre_floor,
+        cutoff,
+        only_speech: false,
+        lf_floor: 0.0,
+        ratio,
+    };
     let configs = [
-        ("gate only", k(0.0, 1000.0, false, 10.0)),
-        ("keyboard mode (default)", k(30.0, crate::dsp::PRE_CUTOFF, false, 10.0)),
-        ("keyboard mode, sensitivity 0", k(30.0, crate::dsp::PRE_CUTOFF, false, 25.0)),
-        ("keyboard mode, sensitivity 0.8", k(30.0, crate::dsp::PRE_CUTOFF, false, 5.7)),
-        ("keyboard mode + low dip 6 dB", lf(6.0)),
-        ("keyboard mode + low dip 12 dB", lf(12.0)),
-        ("keyboard mode + low dip 20 dB", lf(20.0)),
+        ("gate only", k(0.0, 1000.0, 6.0, 10.0)),
+        ("declick >1k (current default)", k(30.0, 1000.0, 6.0, 10.0)),
+        ("declick >2k", k(30.0, 2000.0, 6.0, 10.0)),
+        ("declick >3k", k(30.0, 3000.0, 6.0, 10.0)),
+        ("declick >2k, loud clicks only (30x)", k(30.0, 2000.0, 30.0, 10.0)),
+        ("declick >2k, loud only (100x)", k(30.0, 2000.0, 100.0, 10.0)),
+        ("declick >1k, loud only (30x)", k(30.0, 1000.0, 30.0, 10.0)),
+        ("declick >2k, crisp only (onset 25)", k(30.0, 2000.0, 6.0, 25.0)),
+        ("declick >2k, gentle (12 dB)", k(12.0, 2000.0, 6.0, 10.0)),
     ];
     for (name, k) in configs {
         let (ref_kb, _, _, false_det) = run(speech, Some(k));
@@ -288,7 +312,7 @@ fn scenario(label: &str, speech: &[f32], tag: &str, typing: Option<&[f32]>) {
         );
         let total = db(resid(o, &ideal[..len - sh]) / energy(&clicks));
         println!("{:<44} overall error vs typing energy: {:.1} dB", "", total);
-        if name == "keyboard mode (default)" {
+        if name == "declick >1k (current default)" {
             write_wav(&format!("eval-audio/{tag}_3_keyboard_mode.wav"), &out_kb);
         }
     }
