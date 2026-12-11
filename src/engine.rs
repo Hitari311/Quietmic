@@ -609,6 +609,9 @@ fn dsp_loop(
     let mut guard = ClickGuard::new(hop, MODEL_SR as f32);
     let mut pre = PreDeclick::new(MODEL_SR as f32);
     let mut declicked = vec![0f32; hop];
+    let mut bypass_line: std::collections::VecDeque<f32> = std::iter::repeat(0.0).take(crate::dsp::DF_DELAY).collect();
+    let mut bypass = vec![0f32; hop];
+    let mut mix = if shared.enabled.load(Ordering::Relaxed) { 1.0f32 } else { 0.0 };
     let mut kb_was = false;
     let mut limiter = Limiter::new();
     let mut mute_gain = 1.0f32;
@@ -656,7 +659,8 @@ fn dsp_loop(
                 shared.clipped_frames.fetch_add(1, Ordering::Relaxed);
             }
             // Keyboard mode = remove clicks before the model + look-ahead voice gate after it.
-            let kb = enabled && shared.keyboard_mode.load(Ordering::Relaxed);
+            // Its delay stays in place even while suppression is off, so toggling never jumps.
+            let kb = shared.keyboard_mode.load(Ordering::Relaxed);
             if kb != kb_was {
                 guard.reset();
                 pre = PreDeclick::new(MODEL_SR as f32);
@@ -665,7 +669,7 @@ fn dsp_loop(
             let t0 = Instant::now();
             let model_in: &[f32] = if kb {
                 // Always active: CI showed gating it on detected speech lets word-initial clicks through.
-                pre.process(frame, &mut declicked, ld(&shared.click_onset), ld(&shared.click_duck_db), true);
+                pre.process(frame, &mut declicked, ld(&shared.click_onset), ld(&shared.click_duck_db), enabled);
                 &declicked
             } else {
                 frame
@@ -674,8 +678,20 @@ fn dsp_loop(
             let noisy = ArrayView2::from_shape((1, hop), model_in)?;
             let enh = ArrayViewMut2::from_shape((1, hop), &mut enhanced[..])?;
             let lsnr = df.process(noisy, enh)?;
-            if !enabled {
-                enhanced.copy_from_slice(frame);
+            // Bypass = the model's input delayed by the model's own delay, so ON/OFF line up in
+            // time; switching crossfades over one 10 ms frame (no stutter on the hotkey).
+            bypass_line.extend(model_in.iter().copied());
+            for (b, v) in bypass.iter_mut().zip(bypass_line.drain(..hop)) {
+                *b = v;
+            }
+            let mix_target = if enabled { 1.0 } else { 0.0 };
+            if mix != mix_target || mix_target == 0.0 {
+                let n = hop as f32;
+                for (i, (e, b)) in enhanced.iter_mut().zip(bypass.iter()).enumerate() {
+                    let m = mix + (mix_target - mix) * (i as f32 / n);
+                    *e = *e * m + *b * (1.0 - m);
+                }
+                mix = mix_target;
             }
             let load = t0.elapsed().as_secs_f32() / frame_secs;
             load_avg = load_avg * 0.95 + load * 0.05;
@@ -683,7 +699,8 @@ fn dsp_loop(
             // Optional gate: fully mutes when the model hears no speech (Krisp-like dead air).
             let thresh = ld(&shared.gate_thresh_db);
             let open = if kb {
-                guard.process(&mut enhanced, frame, lsnr, thresh, 0.0, ld(&shared.click_onset))
+                // While suppression is off the gate is held open (lsnr = +99) but its delay is kept.
+                guard.process(&mut enhanced, frame, if enabled { lsnr } else { 99.0 }, thresh, 0.0, ld(&shared.click_onset))
             } else {
                 let gate_on = enabled && shared.gate.load(Ordering::Relaxed);
                 gate.process(&mut enhanced, lsnr, gate_on, thresh)

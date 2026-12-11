@@ -613,8 +613,8 @@ impl eframe::App for App {
                 if self.running() {
                     ui.small(format!(
                         "Added delay ≈ {:.0} ms{}",
-                        engine::latency_ms(self.s.keyboard_mode && self.s.enabled),
-                        if self.s.keyboard_mode && self.s.enabled { " (keyboard mode adds ~41 ms)" } else { "" }
+                        engine::latency_ms(self.s.keyboard_mode),
+                        if self.s.keyboard_mode { " (keyboard mode adds ~41 ms)" } else { "" }
                     ));
                 }
                 if self.running() && load > 0.8 {
