@@ -74,6 +74,7 @@ struct Kb {
     only_speech: bool,
     lf_floor: f32,
     ratio: f32,
+    gate_thr: f32,
 }
 
 /// Runs the real-time pipeline exactly like the app does (10 ms hops).
@@ -110,7 +111,7 @@ fn run(input: &[f32], kb: Option<Kb>) -> (Vec<f32>, Vec<f32>, f32, u64) {
             )
             .unwrap();
         if let Some(k) = kb {
-            guard.process(&mut enh, frame, lsnr, -5.0, k.post_duck, k.onset);
+            guard.process(&mut enh, frame, lsnr, k.gate_thr, k.post_duck, k.onset);
         }
         recent.rotate_left(1);
         recent[4] = lsnr;
@@ -288,17 +289,15 @@ fn scenario(label: &str, speech: &[f32], tag: &str, typing: Option<&[f32]>) {
         only_speech: false,
         lf_floor: 0.0,
         ratio,
+        gate_thr: -5.0,
     };
+    let dflt = k(30.0, crate::dsp::PRE_CUTOFF, 6.0, 10.0);
     let configs = [
         ("gate only", k(0.0, 1000.0, 6.0, 10.0)),
-        ("declick >1k (current default)", k(30.0, 1000.0, 6.0, 10.0)),
-        ("declick >2k", k(30.0, 2000.0, 6.0, 10.0)),
-        ("declick >3k", k(30.0, 3000.0, 6.0, 10.0)),
-        ("declick >2k, loud clicks only (30x)", k(30.0, 2000.0, 30.0, 10.0)),
-        ("declick >2k, loud only (100x)", k(30.0, 2000.0, 100.0, 10.0)),
-        ("declick >1k, loud only (30x)", k(30.0, 1000.0, 30.0, 10.0)),
-        ("declick >2k, crisp only (onset 25)", k(30.0, 2000.0, 6.0, 25.0)),
-        ("declick >2k, gentle (12 dB)", k(12.0, 2000.0, 6.0, 10.0)),
+        ("declick >1k (current default)", dflt),
+        ("default, voice gate opens at 0 dB", Kb { gate_thr: 0.0, ..dflt }),
+        ("default, voice gate opens at +3 dB", Kb { gate_thr: 3.0, ..dflt }),
+        ("default, voice gate opens at +6 dB", Kb { gate_thr: 6.0, ..dflt }),
     ];
     for (name, k) in configs {
         let (ref_kb, _, _, false_det) = run(speech, Some(k));
@@ -348,32 +347,15 @@ fn typing_while_silent(t: &[f32], len: usize) {
     };
     let (out_df, _, _, _) = run(&input, None);
     report("DeepFilterNet only", &out_df);
-    let k = |pre_floor: f32, onset: f32| Kb { post_duck: 0.0, onset, pre_floor, cutoff: crate::dsp::PRE_CUTOFF, only_speech: false, lf_floor: 0.0, ratio: 6.0 };
+    let k = |pre_floor: f32, onset: f32| Kb { post_duck: 0.0, onset, pre_floor, cutoff: crate::dsp::PRE_CUTOFF, only_speech: false, lf_floor: 0.0, ratio: 6.0, gate_thr: -5.0 };
     for (name, kb) in [
         ("keyboard mode: gate only", k(0.0, 10.0)),
         ("keyboard mode: gate + declick", k(30.0, 10.0)),
         ("keyboard mode: gate + crisp declick", k(30.0, 25.0)),
+        ("keyboard mode default, gate opens at 0 dB", Kb { gate_thr: 0.0, ..k(30.0, 10.0) }),
+        ("keyboard mode default, gate opens at +3 dB", Kb { gate_thr: 3.0, ..k(30.0, 10.0) }),
     ] {
         let (o, _, _, _) = run(&input, Some(kb));
         report(name, &o);
-    }
-    for thr in [0.0f32, 5.0] {
-        // stricter voice threshold
-        let rp = RuntimeParams::default_with_ch(1).with_atten_lim(100.0);
-        let mut df = DfTract::new(DfParams::default(), &rp).unwrap();
-        let mut g = ClickGuard::new(480, SR as f32);
-        let mut enh = vec![0f32; 480];
-        let mut out = Vec::new();
-        for frame in input.chunks_exact(480) {
-            let l = df
-                .process(
-                    ArrayView2::from_shape((1, 480), frame).unwrap(),
-                    ArrayViewMut2::from_shape((1, 480), &mut enh[..]).unwrap(),
-                )
-                .unwrap();
-            g.process(&mut enh, frame, l, thr, 0.0, 10.0);
-            out.extend_from_slice(&enh);
-        }
-        report(&format!("keyboard mode: gate only, voice thresh {thr} dB"), &out);
     }
 }
