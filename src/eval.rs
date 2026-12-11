@@ -204,3 +204,85 @@ fn eval_keyboard_clicks_on_real_speech() {
     }
     assert!(rtf < 1.0, "not real-time on this machine");
 }
+
+
+fn score(dets: &[i64], truth: &[usize]) -> (usize, usize) {
+    // matched = detections within [p − 2 ms, p + 6 ms] of a true click
+    let mut hit = vec![false; truth.len()];
+    let mut false_pos = 0;
+    for &d in dets {
+        let mut ok = false;
+        for (i, &p) in truth.iter().enumerate() {
+            let dp = d - p as i64;
+            if (-96..=288).contains(&dp) {
+                hit[i] = true;
+                ok = true;
+                break;
+            }
+        }
+        if !ok {
+            false_pos += 1;
+        }
+    }
+    (hit.iter().filter(|&&h| h).count(), false_pos)
+}
+
+/// Grid search for the click detector on two scenarios:
+///  A) very noisy speech (0 dB SNR) + clicks,  B) clean-ish speech (model output) + light hiss + clicks.
+#[test]
+#[ignore]
+fn eval_detector_grid() {
+    use crate::dsp::{detect_clicks, DetParams};
+    let path = std::env::var("QUIETMIC_EVAL_WAV").expect("set QUIETMIC_EVAL_WAV");
+    let speech = load_wav(&path);
+    let hop = 480;
+    let len = speech.len() / hop * hop;
+    let noisy_speech = &speech[..len];
+    let (clean, lsnr, _, _) = run(noisy_speech, None);
+    let mut rng = Lcg(42);
+    let quiet_room: Vec<f32> = clean.iter().map(|&v| v + 0.002 * rng.next()).collect();
+    let secs = len as f32 / SR as f32;
+
+    println!("\n=== click detector grid search ({secs:.0} s) ===");
+    println!("{:<44} {:>18} {:>18}  {:>6}", "params", "A noisy: hit/fp/s", "B quiet: hit/fp/s", "score");
+    let mut rows = Vec::new();
+    for &(name, base) in &[("A", noisy_speech), ("B", &quiet_room[..])] {
+        let _ = name;
+        let _ = base;
+    }
+    for &fc in &[2500.0f32, 4000.0, 6000.0] {
+        for &ratio in &[6.0f32, 12.0, 24.0, 48.0] {
+            for &onset in &[1.0f32, 4.0, 10.0, 25.0] {
+                for &decay in &[0.15f32, 0.3] {
+                    let p = DetParams { ratio, onset, fc, decay };
+                    let mut res = Vec::new();
+                    for base in [noisy_speech, &quiet_room[..]] {
+                        let peak = base.iter().fold(0f32, |m, s| m.max(s.abs()));
+                        let (clicks, pos) = make_clicks(len, peak * 0.5);
+                        let with: Vec<f32> = base.iter().zip(&clicks).map(|(a, b)| a + b).collect();
+                        let (hit, fp_with) = score(&detect_clicks(&with, SR as f32, p), &pos);
+                        let fp_clean = detect_clicks(base, SR as f32, p).len();
+                        let _ = fp_with;
+                        res.push((hit as f32 / pos.len() as f32, fp_clean as f32 / secs));
+                    }
+                    // Score: favour recall in the quiet room, punish false hits (≈ muffled consonants).
+                    let sc = res[1].0 * 2.0 + res[0].0 - 0.15 * (res[0].1 + 2.0 * res[1].1);
+                    rows.push((sc, p, res));
+                }
+            }
+        }
+    }
+    rows.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+    for (sc, p, r) in rows.iter().take(15) {
+        println!(
+            "fc {:>5} ratio {:>4} onset {:>4} decay {:>4} {:>9.0}% {:>5.1}/s {:>11.0}% {:>5.1}/s  {:>6.2}",
+            p.fc, p.ratio, p.onset, p.decay, r[0].0 * 100.0, r[0].1, r[1].0 * 100.0, r[1].1, sc
+        );
+    }
+    let d = DetParams::default();
+    if let Some((sc, _, r)) = rows.iter().find(|(_, p, _)| p.fc == d.fc && p.ratio == d.ratio && p.onset == d.onset && p.decay == d.decay) {
+        println!("current default: A {:.0}% {:.1}/s  B {:.0}% {:.1}/s  score {:.2}", r[0].0 * 100.0, r[0].1, r[1].0 * 100.0, r[1].1, sc);
+    }
+    let speech_frames = lsnr.iter().filter(|&&l| l > 0.0).count();
+    println!("(speech frames: {speech_frames} of {})", lsnr.len());
+}

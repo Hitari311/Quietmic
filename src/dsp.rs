@@ -172,13 +172,34 @@ impl FirLowPass {
     }
 }
 
+/// Tunable click-detector parameters (defaults chosen from the CI grid search).
+#[derive(Clone, Copy, Debug)]
+pub struct DetParams {
+    /// 1 ms high-band energy must exceed `ratio` × the 200 ms median…
+    pub ratio: f32,
+    /// …and `onset` × the loudest of the previous 4 ms (clicks start instantly; speech ramps).
+    pub onset: f32,
+    /// High-pass cutoff of the detection band.
+    pub fc: f32,
+    /// Must decay below `decay` × its peak within 10 ms.
+    pub decay: f32,
+}
+
+impl Default for DetParams {
+    fn default() -> Self {
+        Self { ratio: DEFAULT_CLICK_RATIO, onset: 1.0, fc: 4000.0, decay: 0.15 }
+    }
+}
+
 /// Finds key/mouse clicks in the *raw* mic signal at 1 ms resolution.
 /// A click = high-band energy of a 1 ms block jumps far above the recent median AND falls back
 /// within 10 ms (so sustained sibilants like "sss" are not clicks).
-struct ClickDetector {
+pub(crate) struct ClickDetector {
     hp: HighPass,
+    p: DetParams,
     block: usize,
     hist: VecDeque<f32>,
+    recent: [f32; 4],
     scratch: Vec<f32>,
     baseline: f32,
     pending: Option<(i64, f32, u32)>,
@@ -191,11 +212,13 @@ const HIST_BLOCKS: usize = 200; // 200 ms of context for the median
 const CONFIRM_BLOCKS: u32 = 10; // must decay within 10 ms
 
 impl ClickDetector {
-    fn new(sr: f32) -> Self {
+    pub(crate) fn new(sr: f32, p: DetParams) -> Self {
         Self {
-            hp: HighPass::new(4000.0, sr),
+            hp: HighPass::new(p.fc, sr),
+            p,
             block: BLOCK,
             hist: VecDeque::with_capacity(HIST_BLOCKS + 1),
+            recent: [0.0; 4],
             scratch: Vec::with_capacity(HIST_BLOCKS),
             baseline: 0.0,
             pending: None,
@@ -205,7 +228,7 @@ impl ClickDetector {
     }
 
     /// Feeds raw input; pushes confirmed click positions (raw sample index) into `out`.
-    fn feed(&mut self, raw: &[f32], ratio: f32, out: &mut VecDeque<i64>) {
+    pub(crate) fn feed(&mut self, raw: &[f32], ratio: f32, out: &mut VecDeque<i64>) {
         // Median of the recent past, refreshed once per call (every 10 ms).
         if self.hist.len() >= 20 {
             self.scratch.clear();
@@ -218,8 +241,9 @@ impl ClickDetector {
             let e = self.hp.energy(blk);
             let at = self.pos;
             self.pos += blk.len() as i64;
+            let prev_max = self.recent.iter().copied().fold(0f32, f32::max);
             if let Some((p, peak, seen)) = self.pending {
-                if e < peak * 0.15 {
+                if e < peak * self.p.decay {
                     if p - self.last_click > 480 {
                         out.push_back(p);
                     }
@@ -230,15 +254,31 @@ impl ClickDetector {
                 } else {
                     self.pending = Some((p, peak.max(e), seen + 1));
                 }
-            } else if self.hist.len() >= 20 && e > 1e-9 && e > self.baseline.max(1e-10) * ratio {
+            } else if self.hist.len() >= 20
+                && e > 1e-9
+                && e > self.baseline.max(1e-10) * ratio
+                && e > prev_max * self.p.onset
+            {
                 self.pending = Some((at, e, 0));
             }
+            self.recent.rotate_left(1);
+            self.recent[3] = e;
             self.hist.push_back(e);
             if self.hist.len() > HIST_BLOCKS {
                 self.hist.pop_front();
             }
         }
     }
+}
+
+/// Offline helper (evaluation): all click positions in a signal.
+pub fn detect_clicks(x: &[f32], sr: f32, p: DetParams) -> Vec<i64> {
+    let mut d = ClickDetector::new(sr, p);
+    let mut out = VecDeque::new();
+    for chunk in x.chunks(480) {
+        d.feed(chunk, p.ratio, &mut out);
+    }
+    out.into_iter().collect()
 }
 
 /// "Keyboard mode": a look-ahead voice gate + click remover.
@@ -305,7 +345,7 @@ impl ClickGuard {
             hop,
             audio: VecDeque::with_capacity(LOOKAHEAD + 2),
             lsnrs: VecDeque::with_capacity(LOOKAHEAD + 2),
-            det: ClickDetector::new(sr),
+            det: ClickDetector::new(sr, DetParams::default()),
             clicks: VecDeque::new(),
             model_delay: model_delay as i64,
             out_pos: 0,
