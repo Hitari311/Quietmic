@@ -287,6 +287,8 @@ pub fn detect_clicks(x: &[f32], sr: f32, p: DetParams) -> Vec<i64> {
 
 /// Delay the pre-declicker adds before the model (10 ms).
 pub const PRE_DELAY: usize = 480;
+/// Frequencies above this are removed around a click.
+pub const PRE_CUTOFF: f32 = 2000.0;
 const PRE_CONFIRM_BLOCKS: u32 = 7;
 const PRE_BEFORE: i64 = 48; // 1 ms before the click onset
 const PRE_AFTER: i64 = 336; // 7 ms after
@@ -308,20 +310,26 @@ pub struct PreDeclick {
 
 impl PreDeclick {
     pub fn new(sr: f32) -> Self {
+        Self::with_cutoff(sr, PRE_CUTOFF)
+    }
+
+    pub fn with_cutoff(sr: f32, cutoff: f32) -> Self {
         let mut det = ClickDetector::new(sr, DetParams::default());
         det.confirm = PRE_CONFIRM_BLOCKS;
         let mut line = VecDeque::with_capacity(PRE_DELAY);
         line.extend(std::iter::repeat(0.0).take(PRE_DELAY - FIR_DELAY));
-        Self { det, clicks: VecDeque::new(), line, fir: FirLowPass::new(2000.0, sr), out_pos: -(PRE_DELAY as i64), detected: 0 }
+        Self { det, clicks: VecDeque::new(), line, fir: FirLowPass::new(cutoff, sr), out_pos: -(PRE_DELAY as i64), detected: 0 }
     }
 
     /// `out` receives `input` delayed by `PRE_DELAY` samples with clicks removed.
     /// `floor_db`: how much of the click band is removed (e.g. 30).
-    pub fn process(&mut self, input: &[f32], out: &mut [f32], onset: f32, floor_db: f32) {
+    /// `active`: false = detect but pass audio through untouched (e.g. while nobody is talking,
+    /// where the model already removes clicks very well on its own).
+    pub fn process(&mut self, input: &[f32], out: &mut [f32], onset: f32, floor_db: f32, active: bool) {
         let before = self.clicks.len();
         self.det.feed(input, onset, &mut self.clicks);
         self.detected += (self.clicks.len() - before) as u64;
-        let floor = 10f32.powf(-floor_db.max(0.0) / 20.0);
+        let floor = if active { 10f32.powf(-floor_db.max(0.0) / 20.0) } else { 1.0 };
         for (x, o) in input.iter().zip(out.iter_mut()) {
             self.line.push_back(*x);
             let y0 = self.line.pop_front().unwrap_or(0.0);
@@ -774,7 +782,7 @@ mod tests {
             }
             ins.extend_from_slice(&v);
             let mut o = vec![0f32; HOP];
-            d.process(&v, &mut o, DEFAULT_ONSET, 30.0);
+            d.process(&v, &mut o, DEFAULT_ONSET, 30.0, true);
             outs.extend_from_slice(&o);
         }
         assert_eq!(d.detected as usize, cpos.len(), "all clicks found");

@@ -495,6 +495,7 @@ fn dsp_loop(
     let mut guard = ClickGuard::new(hop, MODEL_SR as f32);
     let mut pre = PreDeclick::new(MODEL_SR as f32);
     let mut declicked = vec![0f32; hop];
+    let mut recent_lsnr = [-15f32; 5];
     let mut kb_was = false;
     let mut limiter = Limiter::new();
     let mut load_avg = 0.0f32;
@@ -546,7 +547,8 @@ fn dsp_loop(
             }
             let t0 = Instant::now();
             let model_in: &[f32] = if kb {
-                pre.process(frame, &mut declicked, ld(&shared.click_onset), ld(&shared.click_duck_db));
+                let talking = recent_lsnr.iter().any(|&l| l > 0.0);
+                pre.process(frame, &mut declicked, ld(&shared.click_onset), ld(&shared.click_duck_db), talking);
                 &declicked
             } else {
                 frame
@@ -555,6 +557,8 @@ fn dsp_loop(
             let noisy = ArrayView2::from_shape((1, hop), model_in)?;
             let enh = ArrayViewMut2::from_shape((1, hop), &mut enhanced[..])?;
             let lsnr = df.process(noisy, enh)?;
+            recent_lsnr.rotate_left(1);
+            recent_lsnr[4] = lsnr;
             if !enabled {
                 enhanced.copy_from_slice(frame);
             }

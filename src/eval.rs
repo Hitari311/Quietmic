@@ -70,6 +70,8 @@ struct Kb {
     post_duck: f32,
     onset: f32,
     pre_floor: f32,
+    cutoff: f32,
+    only_speech: bool,
 }
 
 /// Runs the real-time pipeline exactly like the app does (10 ms hops).
@@ -79,7 +81,8 @@ fn run(input: &[f32], kb: Option<Kb>) -> (Vec<f32>, Vec<f32>, f32, u64) {
     let mut df = DfTract::new(DfParams::default(), &rp).unwrap();
     let hop = df.hop_size;
     let mut guard = ClickGuard::new(hop, SR as f32);
-    let mut pre = crate::dsp::PreDeclick::new(SR as f32);
+    let mut pre = crate::dsp::PreDeclick::with_cutoff(SR as f32, kb.map(|k| k.cutoff).unwrap_or(2000.0));
+    let mut recent = [-15f32; 5];
     let mut declicked = vec![0f32; hop];
     let mut out = Vec::with_capacity(input.len());
     let mut lsnrs = Vec::new();
@@ -88,7 +91,8 @@ fn run(input: &[f32], kb: Option<Kb>) -> (Vec<f32>, Vec<f32>, f32, u64) {
     for frame in input.chunks_exact(hop) {
         let model_in: &[f32] = match kb {
             Some(k) if k.pre_floor > 0.0 => {
-                pre.process(frame, &mut declicked, k.onset, k.pre_floor);
+                let active = !k.only_speech || recent.iter().any(|&l| l > 0.0);
+                pre.process(frame, &mut declicked, k.onset, k.pre_floor, active);
                 &declicked
             }
             _ => frame,
@@ -102,6 +106,8 @@ fn run(input: &[f32], kb: Option<Kb>) -> (Vec<f32>, Vec<f32>, f32, u64) {
         if let Some(k) = kb {
             guard.process(&mut enh, frame, lsnr, -5.0, k.post_duck, k.onset);
         }
+        recent.rotate_left(1);
+        recent[4] = lsnr;
         lsnrs.push(lsnr);
         out.extend_from_slice(&enh);
     }
@@ -215,13 +221,14 @@ fn scenario(label: &str, speech: &[f32], tag: &str) {
     write_wav(&format!("eval-audio/{tag}_2_deepfilternet_only.wav"), &out_df);
 
     let ideal_e = energy(&ideal);
+    let k = |pre_floor: f32, cutoff: f32, only_speech: bool, onset: f32| Kb { post_duck: 0.0, onset, pre_floor, cutoff, only_speech };
     let configs = [
-        ("gate only", Kb { post_duck: 0.0, onset: 10.0, pre_floor: 0.0 }),
-        ("post-model duck 18 dB", Kb { post_duck: 18.0, onset: 10.0, pre_floor: 0.0 }),
-        ("PRE-model declick 30 dB", Kb { post_duck: 0.0, onset: 10.0, pre_floor: 30.0 }),
-        ("PRE-model declick 30 dB, sens 0", Kb { post_duck: 0.0, onset: 25.0, pre_floor: 30.0 }),
-        ("PRE-model declick 30 dB, sens 0.8", Kb { post_duck: 0.0, onset: 5.7, pre_floor: 30.0 }),
-        ("PRE declick 30 + post duck 12", Kb { post_duck: 12.0, onset: 10.0, pre_floor: 30.0 }),
+        ("gate only", k(0.0, 2000.0, false, 10.0)),
+        ("PRE 30 dB >2k", k(30.0, 2000.0, false, 10.0)),
+        ("PRE 30 dB >2k, only while talking", k(30.0, 2000.0, true, 10.0)),
+        ("PRE 30 dB >1k", k(30.0, 1000.0, false, 10.0)),
+        ("PRE 30 dB >1k, only while talking", k(30.0, 1000.0, true, 10.0)),
+        ("PRE 30 dB >1k, only while talking, sens 0.8", k(30.0, 1000.0, true, 5.7)),
     ];
     for (name, k) in configs {
         let (ref_kb, _, _, false_det) = run(speech, Some(k));
@@ -236,7 +243,7 @@ fn scenario(label: &str, speech: &[f32], tag: &str) {
             "{:<44} {:>6.1} dB {:>6.1} dB {:>6.1} dB {:>6.1} dB {:>6} {:>6} {:>6.1} dB",
             name, l[0], l[1], l[2], l[3], found, false_det, dmg
         );
-        if name.starts_with("PRE-model declick 30 dB") && k.onset == 10.0 {
+        if name == "PRE 30 dB >2k, only while talking" {
             write_wav(&format!("eval-audio/{tag}_3_keyboard_mode.wav"), &out_kb);
         }
     }
