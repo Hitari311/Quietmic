@@ -428,6 +428,20 @@ impl eframe::App for App {
                     .add(egui::Slider::new(&mut self.s.strength_db, 6.0..=100.0).text("strength (dB)").step_by(1.0))
                     .on_hover_text("How much noise is removed. 100 = everything that isn't voice (Krisp-like). Lower keeps some room sound and can sound more natural.")
                     .changed();
+                ui.horizontal(|ui| {
+                    ui.small("presets:");
+                    for (name, db, tip) in [
+                        ("Natural", 30.0, "Keeps a little room sound — most natural voice"),
+                        ("Balanced", 60.0, "Strong cleaning, fewer artifacts — try this if your voice sounds robotic"),
+                        ("Max", 100.0, "Removes everything that isn't voice (Krisp-like)"),
+                    ] {
+                        let sel = (self.s.strength_db - db).abs() < 0.5;
+                        if ui.selectable_label(sel, name).on_hover_text(tip).clicked() {
+                            self.s.strength_db = db;
+                            changed = true;
+                        }
+                    }
+                });
                 changed |= ui
                     .add(egui::Slider::new(&mut self.s.volume_db, -12.0..=12.0).text("output volume (dB)").step_by(0.5))
                     .on_hover_text("Make your voice louder or quieter. A limiter stops it from ever clipping.")
