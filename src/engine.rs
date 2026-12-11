@@ -466,7 +466,10 @@ where
                 }
             }
             for frame in data.chunks(ch) {
-                if prod.push(f32::from_sample(frame[cur])).is_err() {
+                // `get` guards against a (malformed) partial frame at the end of a buffer.
+                let x = frame.get(cur).or_else(|| frame.first()).copied();
+                let Some(x) = x else { continue };
+                if prod.push(f32::from_sample(x)).is_err() {
                     break; // DSP thread stalled; drop rather than block the audio thread
                 }
             }
