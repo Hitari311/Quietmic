@@ -25,6 +25,9 @@ struct Settings {
     strength_db: f32,
     gate: bool,
     gate_thresh_db: f32,
+    /// Look-ahead gate + click ducker for keyboard/mouse noise.
+    keyboard_mode: bool,
+    click_duck_db: f32,
     /// Output volume in dB (limited so it never clips).
     volume_db: f32,
     monitor: bool,
@@ -43,6 +46,8 @@ impl Default for Settings {
             strength_db: 100.0,
             gate: false,
             gate_thresh_db: -5.0,
+            keyboard_mode: true,
+            click_duck_db: 12.0,
             volume_db: 0.0,
             monitor: false,
             monitor_device: None,
@@ -125,6 +130,8 @@ impl App {
         self.shared.set_atten_db(self.s.strength_db);
         self.shared.gate.store(self.s.gate, Ordering::Relaxed);
         self.shared.set_gate_thresh_db(self.s.gate_thresh_db);
+        self.shared.keyboard_mode.store(self.s.keyboard_mode, Ordering::Relaxed);
+        self.shared.set_click_duck_db(self.s.click_duck_db);
         self.shared.set_volume(10f32.powf(self.s.volume_db / 20.0));
     }
 
@@ -311,21 +318,32 @@ impl eframe::App for App {
                 .changed();
             ui.horizontal(|ui| {
                 changed |= ui
-                    .checkbox(&mut self.s.gate, "Full silence between words")
-                    .on_hover_text("Mutes the mic completely when the model hears no speech. Great against keyboard clicks while you're quiet.")
+                    .checkbox(&mut self.s.keyboard_mode, "⌨ Keyboard & mouse mode")
+                    .on_hover_text("Clicks can never open your mic on their own, and clicks while you talk are turned down. Looks 30 ms ahead so words aren't cut off (adds 30 ms delay).")
                     .changed();
-                if self.s.gate && self.engine.is_some() {
+                if (self.s.keyboard_mode || self.s.gate) && self.engine.is_some() && self.s.enabled {
                     let (c, t) = if self.shared.gate_open() {
-                        (egui::Color32::from_rgb(70, 180, 100), "● open")
+                        (egui::Color32::from_rgb(70, 180, 100), "● mic open")
                     } else {
-                        (egui::Color32::GRAY, "● muted")
+                        (egui::Color32::GRAY, "● muted (no voice)")
                     };
                     ui.colored_label(c, t);
                 }
             });
-            if self.s.gate {
+            if self.s.keyboard_mode {
                 changed |= ui
-                    .add(egui::Slider::new(&mut self.s.gate_thresh_db, -15.0..=15.0).text("gate sensitivity (SNR dB)"))
+                    .add(egui::Slider::new(&mut self.s.click_duck_db, 0.0..=24.0).text("click removal while talking (dB)").step_by(1.0))
+                    .on_hover_text("How much a click is turned down when it happens while you're speaking. 0 = off.")
+                    .changed();
+            } else {
+                changed |= ui
+                    .checkbox(&mut self.s.gate, "Full silence between words")
+                    .on_hover_text("Mutes the mic completely when the model hears no speech.")
+                    .changed();
+            }
+            if self.s.gate || self.s.keyboard_mode {
+                changed |= ui
+                    .add(egui::Slider::new(&mut self.s.gate_thresh_db, -15.0..=15.0).text("voice sensitivity (SNR dB)"))
                     .on_hover_text("Lower = opens more easily for quiet voices. Raise if noise still slips through.")
                     .changed();
             }

@@ -16,7 +16,7 @@ use df::tract::{DfParams, DfTract, RuntimeParams};
 use ndarray::{ArrayView2, ArrayViewMut2};
 use rtrb::{Consumer, Producer, RingBuffer};
 
-use crate::dsp::{Gate, Limiter};
+use crate::dsp::{ClickGuard, Gate, Limiter};
 use crate::resample::Resampler;
 
 const MODEL_SR: u32 = 48_000;
@@ -33,6 +33,8 @@ pub struct Shared {
     pub enabled: AtomicBool,
     atten_db: AtomicU32,
     pub gate: AtomicBool,
+    pub keyboard_mode: AtomicBool,
+    click_duck_db: AtomicU32,
     gate_thresh_db: AtomicU32,
     volume: AtomicU32,
     in_peak: AtomicU32,
@@ -53,6 +55,8 @@ impl Shared {
             enabled: AtomicBool::new(true),
             atten_db: AtomicU32::new(0),
             gate: AtomicBool::new(false),
+            keyboard_mode: AtomicBool::new(true),
+            click_duck_db: AtomicU32::new(0),
             gate_thresh_db: AtomicU32::new(0),
             volume: AtomicU32::new(0),
             in_peak: AtomicU32::new(0),
@@ -68,6 +72,7 @@ impl Shared {
         st(&s.atten_db, 100.0);
         st(&s.gate_thresh_db, -5.0);
         st(&s.volume, 1.0);
+        st(&s.click_duck_db, 12.0);
         Arc::new(s)
     }
     pub fn set_atten_db(&self, v: f32) {
@@ -75,6 +80,9 @@ impl Shared {
     }
     pub fn set_gate_thresh_db(&self, v: f32) {
         st(&self.gate_thresh_db, v)
+    }
+    pub fn set_click_duck_db(&self, v: f32) {
+        st(&self.click_duck_db, v)
     }
     pub fn set_volume(&self, v: f32) {
         st(&self.volume, v)
@@ -477,6 +485,8 @@ fn dsp_loop(
     let mut mon_buf: Vec<f32> = Vec::with_capacity(8192);
 
     let mut gate = Gate::new(frame_secs);
+    let mut guard = ClickGuard::new(hop, MODEL_SR as f32);
+    let mut kb_was = false;
     let mut limiter = Limiter::new();
     let mut load_avg = 0.0f32;
 
@@ -530,8 +540,19 @@ fn dsp_loop(
             load_avg = load_avg * 0.95 + load * 0.05;
 
             // Optional gate: fully mutes when the model hears no speech (Krisp-like dead air).
-            let gate_on = enabled && shared.gate.load(Ordering::Relaxed);
-            let open = gate.process(&mut enhanced, lsnr, gate_on, ld(&shared.gate_thresh_db));
+            // Keyboard mode = look-ahead gate + click ducking (adds 30 ms latency).
+            let kb = enabled && shared.keyboard_mode.load(Ordering::Relaxed);
+            if kb != kb_was {
+                guard.reset();
+                kb_was = kb;
+            }
+            let thresh = ld(&shared.gate_thresh_db);
+            let open = if kb {
+                guard.process(&mut enhanced, lsnr, thresh, ld(&shared.click_duck_db), true)
+            } else {
+                let gate_on = enabled && shared.gate.load(Ordering::Relaxed);
+                gate.process(&mut enhanced, lsnr, gate_on, thresh)
+            };
             limiter.process(&mut enhanced, ld(&shared.volume));
 
             let out_pk = enhanced.iter().fold(0f32, |m, s| m.max(s.abs()));
