@@ -53,7 +53,11 @@ working while the window is hidden.
 QuietMic reconnects by itself if a device is unplugged or Windows changes its format, and keeps
 retrying at login until your audio devices appear. Only one copy can run at a time.
 
-Settings: `%APPDATA%\QuietMic\settings.json`.
+Settings: `%APPDATA%\QuietMic\settings.json`. Log: `%APPDATA%\QuietMic\quietmic.log` (starts,
+errors, reconnects, audio glitches, crashes; "Open log folder" under Startup & reset). Attach it
+when reporting a problem.
+
+Launching QuietMic while it's already running (e.g. hidden in the tray) brings the window back.
 
 ## Troubleshooting: voice sounds robotic / choppy
 
@@ -63,6 +67,8 @@ Settings: `%APPDATA%\QuietMic\settings.json`.
 2. Turn off the other app's own noise suppression (Discord: Noise Suppression = None; Telegram:
    disable its noise suppression if your version has it). Two suppressors in a row sound robotic.
 3. Still metallic? Lower **strength** to 50–60 dB.
+
+4. Open the log folder: lines like `audio glitches: …` show when the audio broke up.
 
 Since this version, QuietMic never cuts or inserts audio to stay in sync with the cable; it
 nudges the playback rate by at most 0.3 % instead (clock drift compensation), and the voice gate
