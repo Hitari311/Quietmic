@@ -48,6 +48,8 @@ pub struct Shared {
     pub underruns: AtomicU64,
     /// Audio thrown away because the queue grew far too large (should stay 0).
     pub drops: AtomicU64,
+    /// 10 ms frames where the raw mic hit full scale (distortion before any processing).
+    pub clipped_frames: AtomicU64,
     pub model_ready: AtomicBool,
     /// Set by audio error callbacks (device unplugged, format changed...). GUI restarts the engine.
     pub device_error: AtomicBool,
@@ -76,6 +78,7 @@ impl Shared {
             gate_open: AtomicBool::new(true),
             underruns: AtomicU64::new(0),
             drops: AtomicU64::new(0),
+            clipped_frames: AtomicU64::new(0),
             model_ready: AtomicBool::new(false),
             device_error: AtomicBool::new(false),
             status: Mutex::new(String::from("Stopped")),
@@ -591,6 +594,9 @@ fn dsp_loop(
             let enabled = shared.enabled.load(Ordering::Relaxed);
 
             let in_pk = frame.iter().fold(0f32, |m, s| m.max(s.abs()));
+            if in_pk >= 0.985 {
+                shared.clipped_frames.fetch_add(1, Ordering::Relaxed);
+            }
             // Keyboard mode = remove clicks before the model + look-ahead voice gate after it.
             let kb = enabled && shared.keyboard_mode.load(Ordering::Relaxed);
             if kb != kb_was {
@@ -723,4 +729,15 @@ pub fn write_wav16(path: &std::path::Path, samples: &[f32], rate: u32) -> std::i
         b.extend_from_slice(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
     }
     std::fs::write(path, b)
+}
+
+/// Approximate end-to-end delay added by QuietMic (ms), excluding the devices' own buffers.
+pub fn latency_ms(keyboard_mode: bool) -> f32 {
+    let model = crate::dsp::DF_DELAY as f32 / 48.0;
+    let kb = if keyboard_mode {
+        (crate::dsp::keyboard_delay(480) + crate::dsp::PRE_DELAY) as f32 / 48.0
+    } else {
+        0.0
+    };
+    model + kb + TARGET_QUEUE_MS as f32 + 10.0
 }

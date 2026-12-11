@@ -118,6 +118,8 @@ struct App {
     _lock: Option<platform::InstanceLock>,
     /// Voice-test playback (dropping it stops playback).
     player: Option<cpal::Stream>,
+    clip_seen: u64,
+    clip_warn_until: Option<Instant>,
 }
 
 impl App {
@@ -139,6 +141,8 @@ impl App {
             first_frame: true,
             _lock: lock,
             player: None,
+            clip_seen: 0,
+            clip_warn_until: None,
         };
         app.push_settings();
         if app.want_running {
@@ -301,6 +305,13 @@ impl eframe::App for App {
         }
         ctx.request_repaint_after(Duration::from_millis(50));
         self.supervise();
+
+        let clipped = self.shared.clipped_frames.load(Ordering::Relaxed);
+        if clipped > self.clip_seen {
+            self.clip_seen = clipped;
+            self.clip_warn_until = Some(Instant::now() + Duration::from_secs(6));
+        }
+        let clip_warn = self.clip_warn_until.map_or(false, |t| Instant::now() < t);
 
         // Peak meters with a little decay so they're readable.
         self.in_meter = (self.in_meter - 1.5).max(db(self.shared.in_peak()));
@@ -507,6 +518,19 @@ impl eframe::App for App {
                     self.shared.glitches()
                 ))
                 .on_hover_text("Glitches = moments the audio buffer ran dry or overflowed. If this keeps rising while you talk, your voice may sound choppy or robotic: close heavy apps, and set mic and CABLE to 48 kHz in Windows Sound settings.");
+                if clip_warn {
+                    ui.colored_label(
+                        egui::Color32::LIGHT_RED,
+                        "Your mic is clipping (too loud) — this distorts your voice before any cleaning.\nLower the mic volume in Windows Sound settings (Recording → your mic → Levels).",
+                    );
+                }
+                if self.engine.is_some() {
+                    ui.small(format!(
+                        "Added delay ≈ {:.0} ms{}",
+                        engine::latency_ms(self.s.keyboard_mode && self.s.enabled),
+                        if self.s.keyboard_mode && self.s.enabled { " (keyboard mode adds ~41 ms)" } else { "" }
+                    ));
+                }
                 if self.engine.is_some() && load > 0.8 {
                     ui.colored_label(
                         egui::Color32::LIGHT_RED,
