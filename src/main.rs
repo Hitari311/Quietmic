@@ -102,6 +102,8 @@ struct App {
     start_minimized: bool,
     first_frame: bool,
     _lock: Option<platform::InstanceLock>,
+    /// Voice-test playback (dropping it stops playback).
+    player: Option<cpal::Stream>,
 }
 
 impl App {
@@ -122,6 +124,7 @@ impl App {
             start_minimized,
             first_frame: true,
             _lock: lock,
+            player: None,
         };
         app.push_settings();
         if app.want_running {
@@ -202,6 +205,54 @@ impl App {
     }
 }
 
+#[derive(Clone, Copy)]
+enum TestAction {
+    Record,
+    Play(bool),
+    StopPlay,
+    Save,
+}
+
+impl App {
+    fn handle_test(&mut self, a: TestAction) {
+        match a {
+            TestAction::Record => {
+                self.player = None;
+                self.shared.start_recording(6.0);
+                self.note = None;
+            }
+            TestAction::Play(cleaned) => {
+                self.player = None;
+                let (raw, clean) = self.shared.recording();
+                let clip = if cleaned { clean } else { raw };
+                // Play where the user listens: the monitor device if chosen, else default speakers.
+                let dev = if self.s.monitor { self.s.monitor_device.clone() } else { None };
+                match engine::play_clip(dev.as_deref(), &clip) {
+                    Ok(st) => self.player = Some(st),
+                    Err(e) => self.note = Some(format!("Couldn't play: {e:#}")),
+                }
+            }
+            TestAction::StopPlay => self.player = None,
+            TestAction::Save => {
+                let (raw, clean) = self.shared.recording();
+                let dir = dirs::document_dir().or_else(dirs::home_dir).unwrap_or_default();
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let a = dir.join(format!("QuietMic test {stamp} - original.wav"));
+                let b = dir.join(format!("QuietMic test {stamp} - cleaned.wav"));
+                self.note = Some(
+                    match engine::write_wav16(&a, &raw, 48_000).and_then(|_| engine::write_wav16(&b, &clean, 48_000)) {
+                        Ok(()) => format!("Saved to {}", dir.display()),
+                        Err(e) => format!("Couldn't save: {e}"),
+                    },
+                );
+            }
+        }
+    }
+}
+
 fn db(x: f32) -> f32 {
     20.0 * x.max(1e-6).log10()
 }
@@ -245,6 +296,7 @@ impl eframe::App for App {
         let mut restart = false;
         let mut toggle_run = false;
         let mut login_changed = false;
+        let mut test_action: Option<TestAction> = None;
 
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -383,6 +435,42 @@ impl eframe::App for App {
                     ui.small("Use headphones, or your speakers will feed back into the mic.");
                 }
 
+                ui.collapsing("🎙 Test your voice", |ui| {
+                    ui.small("Records 6 seconds. Talk (and type) normally, then compare in your headphones.");
+                    if let Some(p) = self.shared.recording_progress() {
+                        ui.add(egui::ProgressBar::new(p).text("recording… talk now"));
+                    } else {
+                        let has_clip = self.shared.has_recording();
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(self.engine.is_some(), egui::Button::new("⏺ Record 6 s"))
+                                .on_disabled_hover_text("Press Start first")
+                                .clicked()
+                            {
+                                test_action = Some(TestAction::Record);
+                            }
+                            if has_clip {
+                                if ui.button("▶ Original").clicked() {
+                                    test_action = Some(TestAction::Play(false));
+                                }
+                                if ui.button("▶ Cleaned").clicked() {
+                                    test_action = Some(TestAction::Play(true));
+                                }
+                                if self.player.is_some() && ui.button("■").clicked() {
+                                    test_action = Some(TestAction::StopPlay);
+                                }
+                                if ui
+                                    .button("💾 Save")
+                                    .on_hover_text("Saves both versions as WAV files in your Documents folder")
+                                    .clicked()
+                                {
+                                    test_action = Some(TestAction::Save);
+                                }
+                            }
+                        });
+                    }
+                });
+
                 ui.collapsing("Startup", |ui| {
                     changed |= ui.checkbox(&mut self.s.autostart, "Turn on automatically when QuietMic opens").changed();
                     if ui.checkbox(&mut self.s.run_at_login, "Open QuietMic when Windows starts (minimized)").changed() {
@@ -423,6 +511,9 @@ impl eframe::App for App {
             });
         });
 
+        if let Some(a) = test_action {
+            self.handle_test(a);
+        }
         if toggle_run {
             if self.engine.is_some() || self.retry_at.is_some() {
                 self.want_running = false;

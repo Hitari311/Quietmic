@@ -52,6 +52,10 @@ pub struct Shared {
     /// Set by audio error callbacks (device unplugged, format changed...). GUI restarts the engine.
     pub device_error: AtomicBool,
     pub status: Mutex<String>,
+    rec_left: AtomicU32,
+    rec_total: AtomicU32,
+    rec_raw: Mutex<Vec<f32>>,
+    rec_clean: Mutex<Vec<f32>>,
 }
 
 impl Shared {
@@ -75,6 +79,10 @@ impl Shared {
             model_ready: AtomicBool::new(false),
             device_error: AtomicBool::new(false),
             status: Mutex::new(String::from("Stopped")),
+            rec_left: AtomicU32::new(0),
+            rec_total: AtomicU32::new(1),
+            rec_raw: Mutex::new(Vec::new()),
+            rec_clean: Mutex::new(Vec::new()),
         };
         st(&s.atten_db, 100.0);
         st(&s.gate_thresh_db, -5.0);
@@ -122,6 +130,32 @@ impl Shared {
     }
     pub fn status(&self) -> String {
         self.status.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+    /// Start recording `secs` of mic input and cleaned output (48 kHz) for the voice test.
+    pub fn start_recording(&self, secs: f32) {
+        if let Ok(mut v) = self.rec_raw.lock() {
+            v.clear();
+        }
+        if let Ok(mut v) = self.rec_clean.lock() {
+            v.clear();
+        }
+        let frames = (secs * 100.0) as u32;
+        self.rec_total.store(frames.max(1), Ordering::Relaxed);
+        self.rec_left.store(frames, Ordering::Relaxed);
+    }
+    /// Some(0..1) while recording.
+    pub fn recording_progress(&self) -> Option<f32> {
+        let left = self.rec_left.load(Ordering::Relaxed);
+        (left > 0).then(|| 1.0 - left as f32 / self.rec_total.load(Ordering::Relaxed) as f32)
+    }
+    pub fn has_recording(&self) -> bool {
+        self.rec_left.load(Ordering::Relaxed) == 0 && self.rec_clean.lock().map(|v| !v.is_empty()).unwrap_or(false)
+    }
+    /// (original, cleaned) at 48 kHz, empty if nothing recorded.
+    pub fn recording(&self) -> (Vec<f32>, Vec<f32>) {
+        let a = self.rec_raw.lock().map(|v| v.clone()).unwrap_or_default();
+        let b = self.rec_clean.lock().map(|v| v.clone()).unwrap_or_default();
+        (a, b)
     }
     /// Audible glitches since start (buffer ran dry or overflowed).
     pub fn glitches(&self) -> u64 {
@@ -591,6 +625,13 @@ fn dsp_loop(
                 gate.process(&mut enhanced, lsnr, gate_on, thresh)
             };
             limiter.process(&mut enhanced, ld(&shared.volume));
+            if shared.rec_left.load(Ordering::Relaxed) > 0 {
+                if let (Ok(mut a), Ok(mut b)) = (shared.rec_raw.try_lock(), shared.rec_clean.try_lock()) {
+                    a.extend_from_slice(frame);
+                    b.extend_from_slice(&enhanced);
+                }
+                shared.rec_left.fetch_sub(1, Ordering::Relaxed);
+            }
 
             let out_pk = enhanced.iter().fold(0f32, |m, s| m.max(s.abs()));
             st(&shared.in_peak, in_pk);
@@ -617,4 +658,69 @@ fn dsp_loop(
     }
     shared.set_status("Stopped");
     Ok(())
+}
+
+
+/// Plays a 48 kHz clip once on an output device (None = system default). Drop the stream to stop.
+pub fn play_clip(device: Option<&str>, clip_48k: &[f32]) -> Result<Stream> {
+    let o = open_out(device).context("opening playback device")?;
+    let mut rs = Resampler::new(MODEL_SR, o.cfg.sample_rate.0);
+    let mut data = Vec::with_capacity(clip_48k.len() * 2);
+    rs.process(clip_48k, &mut data);
+    let data = Arc::new(data);
+    let stream = match o.sup.sample_format() {
+        SampleFormat::F32 => clip_stream::<f32>(&o, data),
+        SampleFormat::I16 => clip_stream::<i16>(&o, data),
+        SampleFormat::U16 => clip_stream::<u16>(&o, data),
+        SampleFormat::I32 => clip_stream::<i32>(&o, data),
+        f => Err(anyhow!("unsupported output sample format {f:?}")),
+    }?;
+    stream.play()?;
+    Ok(stream)
+}
+
+fn clip_stream<T>(o: &OutSide, data: Arc<Vec<f32>>) -> Result<Stream>
+where
+    T: SizedSample + FromSample<f32>,
+{
+    let ch = (o.cfg.channels as usize).max(1);
+    let mut pos = 0usize;
+    let stream = o.dev.build_output_stream(
+        &o.cfg,
+        move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
+            for frame in out.chunks_mut(ch) {
+                let s = data.get(pos).copied().unwrap_or(0.0);
+                pos += 1;
+                let v = T::from_sample(s);
+                for x in frame.iter_mut() {
+                    *x = v;
+                }
+            }
+        },
+        |_e| {},
+        None,
+    )?;
+    Ok(stream)
+}
+
+/// Writes a mono 16-bit PCM WAV (no extra crates).
+pub fn write_wav16(path: &std::path::Path, samples: &[f32], rate: u32) -> std::io::Result<()> {
+    let mut b: Vec<u8> = Vec::with_capacity(44 + samples.len() * 2);
+    let data_len = (samples.len() * 2) as u32;
+    b.extend_from_slice(b"RIFF");
+    b.extend_from_slice(&(36 + data_len).to_le_bytes());
+    b.extend_from_slice(b"WAVEfmt ");
+    b.extend_from_slice(&16u32.to_le_bytes());
+    b.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    b.extend_from_slice(&1u16.to_le_bytes()); // mono
+    b.extend_from_slice(&rate.to_le_bytes());
+    b.extend_from_slice(&(rate * 2).to_le_bytes());
+    b.extend_from_slice(&2u16.to_le_bytes());
+    b.extend_from_slice(&16u16.to_le_bytes());
+    b.extend_from_slice(b"data");
+    b.extend_from_slice(&data_len.to_le_bytes());
+    for &s in samples {
+        b.extend_from_slice(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+    }
+    std::fs::write(path, b)
 }
