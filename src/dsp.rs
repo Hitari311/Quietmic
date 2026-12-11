@@ -82,13 +82,13 @@ impl Default for Limiter {
 
 /// RBJ biquad high-pass, used to measure the "click band" (clicks are broadband and sharp;
 /// voice energy sits mostly below 3 kHz).
-struct HighPass {
+pub(crate) struct HighPass {
     b0: f32, b1: f32, b2: f32, a1: f32, a2: f32,
     x1: f32, x2: f32, y1: f32, y2: f32,
 }
 
 impl HighPass {
-    fn new(fc: f32, sr: f32) -> Self {
+    pub(crate) fn new(fc: f32, sr: f32) -> Self {
         let w = 2.0 * std::f32::consts::PI * fc / sr;
         let (sn, cs) = w.sin_cos();
         let alpha = sn / (2.0 * std::f32::consts::FRAC_1_SQRT_2);
@@ -103,7 +103,7 @@ impl HighPass {
         }
     }
     /// Mean energy of the high-passed frame.
-    fn energy(&mut self, buf: &[f32]) -> f32 {
+    pub(crate) fn energy(&mut self, buf: &[f32]) -> f32 {
         let mut e = 0.0;
         for &x in buf {
             let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2 - self.a1 * self.y1 - self.a2 * self.y2;
