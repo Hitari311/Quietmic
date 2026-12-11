@@ -459,10 +459,6 @@ impl eframe::App for App {
                         }
                     }
                 });
-                changed |= ui
-                    .add(egui::Slider::new(&mut self.s.volume_db, -12.0..=12.0).text("output volume (dB)").step_by(0.5))
-                    .on_hover_text("Make your voice louder or quieter. A limiter stops it from ever clipping.")
-                    .changed();
                 ui.horizontal(|ui| {
                     changed |= ui
                         .checkbox(&mut self.s.keyboard_mode, "⌨ Keyboard & mouse mode")
@@ -477,27 +473,34 @@ impl eframe::App for App {
                         ui.colored_label(c, t);
                     }
                 });
-                if self.s.keyboard_mode {
-                    changed |= ui
-                        .add(egui::Slider::new(&mut self.s.click_duck_db, 0.0..=40.0).text("click removal (dB)").step_by(1.0))
-                        .on_hover_text("How strongly each detected click is removed before the AI hears it. 0 = off.")
-                        .changed();
-                    changed |= ui
-                        .add(egui::Slider::new(&mut self.s.click_sensitivity, 0.0..=1.0).text("click detection sensitivity"))
-                        .on_hover_text("Higher catches softer clicks but may slightly dull sharp consonants like \"t\" and \"k\".")
-                        .changed();
-                } else {
+                if !self.s.keyboard_mode {
                     changed |= ui
                         .checkbox(&mut self.s.gate, "Full silence between words")
                         .on_hover_text("Mutes the mic completely when the model hears no speech.")
                         .changed();
                 }
-                if self.s.gate || self.s.keyboard_mode {
+                ui.collapsing("⚙ Advanced", |ui| {
                     changed |= ui
-                        .add(egui::Slider::new(&mut self.s.gate_thresh_db, -15.0..=15.0).text("voice sensitivity (SNR dB)"))
-                        .on_hover_text("Lower = opens more easily for quiet voices. Raise if noise still slips through.")
+                        .add(egui::Slider::new(&mut self.s.volume_db, -12.0..=12.0).text("output volume (dB)").step_by(0.5))
+                        .on_hover_text("Make your voice louder or quieter. A limiter stops it from ever clipping.")
                         .changed();
-                }
+                    if self.s.keyboard_mode {
+                        changed |= ui
+                            .add(egui::Slider::new(&mut self.s.click_duck_db, 0.0..=40.0).text("click removal (dB)").step_by(1.0))
+                            .on_hover_text("How strongly each detected click is removed before the AI hears it. 0 = off.")
+                            .changed();
+                        changed |= ui
+                            .add(egui::Slider::new(&mut self.s.click_sensitivity, 0.0..=1.0).text("click detection sensitivity"))
+                            .on_hover_text("Higher catches softer clicks but may slightly dull sharp consonants like \"t\" and \"k\".")
+                            .changed();
+                    }
+                    if self.s.gate || self.s.keyboard_mode {
+                        changed |= ui
+                            .add(egui::Slider::new(&mut self.s.gate_thresh_db, -15.0..=15.0).text("voice sensitivity (SNR dB)"))
+                            .on_hover_text("Lower = opens more easily for quiet voices. Raise if noise still slips through.")
+                            .changed();
+                    }
+                });
 
                 ui.horizontal(|ui| {
                     restart |= ui
