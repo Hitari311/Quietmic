@@ -539,6 +539,10 @@ impl eframe::App for App {
                 });
                 if self.s.monitor {
                     ui.small("Use headphones, or your speakers will feed back into the mic.");
+                    ui.small(format!(
+                        "You hear yourself ~{:.0} ms late, which can sound distant or echo-y even when the\nsound is fine. To judge quality, use 🎙 Test your voice → ▶ Cleaned instead.",
+                        engine::latency_ms(self.s.keyboard_mode) + 20.0
+                    ));
                 }
                 #[cfg(windows)]
                 {
