@@ -74,6 +74,22 @@ Since this version, QuietMic never cuts or inserts audio to stay in sync with th
 nudges the playback rate by at most 0.3 % instead (clock drift compensation), and the voice gate
 has hysteresis so soft syllables are not chopped.
 
+## Voice level fix ("my voice sounds far away")
+
+DeepFilterNet's runtime skips its deep-filtering stage for frames it judges 20–30 dB "clean"
+while still applying its band gains, which on their own turn the voice body down. In a normal
+room (a little PC/fan noise) that made the voice quieter and fluttery. QuietMic runs both stages
+up to the same threshold (`engine::model_params`). Measured in CI on clean studio speech
+(VoiceBank + LibriSpeech) with added fan-like noise:
+
+| background noise (voice-to-noise) | library default: level / flutter | QuietMic: level / flutter | noise removal |
+|---|---|---|---|
+| quiet room (30 dB) | −2.7 dB / 4.9 dB | −0.1 dB / 0.2 dB | same |
+| PC / fan (25 dB) | −5.0 dB / 4.5 dB | −0.1 dB / 0.2 dB | same |
+| mild fan (20 dB) | −5.1 dB / 5.2 dB | −0.2 dB / 0.3 dB | same |
+
+A regression check in CI fails the evaluation if the voice ever flutters or drops again.
+
 ## How keyboard mode works
 
 Measured in CI on real speech with synthetic key clicks (see `src/eval.rs`):
