@@ -517,12 +517,15 @@ fn eval_voice_coloration() {
 
 
 /// Runs the model with explicit stage thresholds (None = library defaults).
-fn run_df_thr(input: &[f32], thr: Option<(f32, f32, f32)>) -> Vec<f32> {
+fn run_df_cfg(input: &[f32], thr: Option<(f32, f32, f32)>, post_filter: Option<f32>) -> Vec<f32> {
     let mut rp = RuntimeParams::default_with_ch(1).with_atten_lim(100.0);
     if let Some((a, b, c)) = thr {
         rp.min_db_thresh = a;
         rp.max_db_erb_thresh = b;
         rp.max_db_df_thresh = c;
+    }
+    if let Some(beta) = post_filter {
+        rp = rp.with_post_filter(beta);
     }
     let mut df = DfTract::new(DfParams::default(), &rp).unwrap();
     let mut enh = vec![0f32; 480];
@@ -567,11 +570,12 @@ fn eval_voice_level_sweep() {
         d.min_db_thresh, d.max_db_erb_thresh, d.max_db_df_thresh
     );
     println!("{:<20} {:<26} {:>10} {:>9} {:>12} {:>12}", "noise", "thresholds", "voice", "flutter", "dips>6dB", "noise left");
-    let variants: [(&str, Option<(f32, f32, f32)>); 4] = [
-        ("library default", None),
-        ("df = erb (-10/30/30) = APP", Some((-10.0, 30.0, 30.0))),
-        ("both 35 (-15/35/35)", Some((-15.0, 35.0, 35.0))),
-        ("always full (-15/99/99)", Some((-15.0, 99.0, 99.0))),
+    let variants: [(&str, Option<(f32, f32, f32)>, Option<f32>); 5] = [
+        ("library default", None, None),
+        ("df = erb (-10/30/30) = APP", Some((-10.0, 30.0, 30.0)), None),
+        ("APP + post-filter 0.02", Some((-10.0, 30.0, 30.0)), Some(0.02)),
+        ("APP + post-filter 0.05", Some((-10.0, 30.0, 30.0)), Some(0.05)),
+        ("APP, quiet = noise (-5/30/30)", Some((-5.0, 30.0, 30.0)), None),
     ];
     for (kind, snr) in [("pink", 40.0f32), ("pink", 30.0), ("pink", 25.0), ("pink", 20.0), ("pink", 10.0), ("white", 20.0)] {
         let mut r = Lcg(99);
@@ -592,8 +596,8 @@ fn eval_voice_level_sweep() {
         let g = ((ref_total / pe) / 10f64.powf(snr as f64 / 10.0)).sqrt() as f32;
         let input: Vec<f32> = clean.iter().zip(&n).map(|(c, v)| c + v * g).collect();
         let noise_in: f64 = pauses.iter().map(|&k| fe(&input, k)).sum();
-        for (vname, thr) in variants {
-            let out = run_df_thr(&input, thr);
+        for (vname, thr, pf) in variants {
+            let out = run_df_cfg(&input, thr, pf);
             let o = &out[crate::dsp::DF_DELAY..];
             let total: f64 = frames.iter().map(|&k| fe(o, k)).sum();
             let gains: Vec<f64> = frames.iter().map(|&k| 10.0 * (fe(o, k) / fe(clean, k).max(1e-12)).log10()).collect();
