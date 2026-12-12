@@ -7,6 +7,12 @@ on:
 permissions:
   contents: write
 
+# A newer push cancels older in-progress builds, so an older build can never finish last and
+# overwrite the "latest" release with older code.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   windows:
     runs-on: windows-latest
