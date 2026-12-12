@@ -1,22 +1,84 @@
-/// Streaming cubic (Catmull-Rom) resampler with an adjustable ratio.
+/// Streaming resampler with an adjustable ratio.
 ///
-/// Used both for real sample-rate conversion (e.g. 44.1 kHz mic → 48 kHz model) and for clock
-/// drift compensation: the mic and the virtual cable run on different clocks, so instead of
-/// dropping or inserting audio (audible "robotic" glitches) the output ratio is nudged by a
-/// fraction of a percent to keep the buffer level steady.
+/// * Same nominal rate (the usual 48 kHz case, and clock-drift compensation): cubic
+///   (Catmull-Rom) interpolation — bit-exact at 1:1, and the ratio only ever moves by < 0.3 %.
+/// * Real rate conversion (Bluetooth 16 kHz, 44.1 kHz, 96 kHz…): band-limited windowed-sinc
+///   interpolation, so upsampling leaves no mirror images and downsampling doesn't fold
+///   ultrasonic noise into the voice band.
+///
+/// Also used for clock drift compensation: the mic and the virtual cable run on different clocks,
+/// so instead of dropping or inserting audio (audible "robotic" glitches) the output ratio is
+/// nudged by a fraction of a percent to keep the buffer level steady.
 pub struct Resampler {
     base: f64,
     step: f64,
     pos: f64,
     buf: Vec<f32>,
+    sinc: Option<SincKernel>,
+}
+
+/// Tabulated Blackman-Harris-windowed sinc low-pass kernel.
+struct SincKernel {
+    /// Half-width of the kernel in input samples (taps on each side).
+    half: usize,
+    /// Kernel values at t = i / RES for t in [0, half].
+    table: Vec<f32>,
+}
+
+const RES: usize = 512; // table points per input sample
+const ZERO_CROSSINGS: f64 = 16.0; // per side, at the cutoff frequency
+
+impl SincKernel {
+    /// `fc`: cutoff in cycles per input sample (< 0.5).
+    fn new(fc: f64) -> Self {
+        let w = ZERO_CROSSINGS / (2.0 * fc); // support half-width in input samples
+        let half = w.ceil() as usize;
+        let n = half * RES + 2;
+        let table = (0..n)
+            .map(|i| {
+                let t = i as f64 / RES as f64;
+                if t >= w {
+                    return 0.0;
+                }
+                let x = 2.0 * fc * t;
+                let sinc = if x == 0.0 { 1.0 } else { (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x) };
+                // Blackman-Harris over [-w, w]
+                let u = (t / w + 1.0) * 0.5; // 0..1, centre at 0.5
+                let p = 2.0 * std::f64::consts::PI * u;
+                let win = 0.35875 - 0.48829 * p.cos() + 0.14128 * (2.0 * p).cos() - 0.01168 * (3.0 * p).cos();
+                (2.0 * fc * sinc * win) as f32
+            })
+            .collect();
+        Self { half, table }
+    }
+
+    #[inline]
+    fn at(&self, t: f64) -> f32 {
+        let x = t.abs() * RES as f64;
+        let i = x as usize;
+        if i + 1 >= self.table.len() {
+            return 0.0;
+        }
+        let f = (x - i as f64) as f32;
+        self.table[i] + (self.table[i + 1] - self.table[i]) * f
+    }
 }
 
 impl Resampler {
     pub fn new(in_rate: u32, out_rate: u32) -> Self {
         let base = in_rate as f64 / out_rate as f64;
-        let mut buf = Vec::with_capacity(4096);
-        buf.push(0.0); // one sample of history for the cubic kernel
-        Self { base, step: base, pos: 1.0, buf }
+        if in_rate == out_rate {
+            let mut buf = Vec::with_capacity(4096);
+            buf.push(0.0); // one sample of history for the cubic kernel
+            return Self { base, step: base, pos: 1.0, buf, sinc: None };
+        }
+        // Cutoff a little below the lower Nyquist frequency (in input-sample units).
+        let fc = 0.5 * (1.0f64).min(1.0 / base) * 0.92;
+        let k = SincKernel::new(fc);
+        let half = k.half;
+        let mut buf = Vec::with_capacity(8192);
+        buf.extend(std::iter::repeat(0.0).take(half));
+        Self { base, step: base, pos: half as f64, buf, sinc: Some(k) }
     }
 
     /// Multiply the nominal ratio by `scale` (e.g. 1.001 = consume input 0.1% faster,
@@ -27,6 +89,13 @@ impl Resampler {
 
     pub fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
         self.buf.extend_from_slice(input);
+        match &self.sinc {
+            None => self.process_cubic(out),
+            Some(_) => self.process_sinc(out),
+        }
+    }
+
+    fn process_cubic(&mut self, out: &mut Vec<f32>) {
         let b = &self.buf;
         while self.pos + 2.0 < b.len() as f64 {
             let i = self.pos as usize;
@@ -42,6 +111,26 @@ impl Resampler {
             self.pos += self.step;
         }
         let keep_from = (self.pos as usize).saturating_sub(1).min(self.buf.len());
+        self.buf.drain(..keep_from);
+        self.pos -= keep_from as f64;
+    }
+
+    fn process_sinc(&mut self, out: &mut Vec<f32>) {
+        let Some(k) = &self.sinc else { return };
+        let half = k.half;
+        let b = &self.buf;
+        while self.pos + (half as f64) < b.len() as f64 {
+            let i = self.pos as usize;
+            let lo = i + 1 - half;
+            let hi = i + half;
+            let mut acc = 0.0f32;
+            for (j, &x) in b[lo..=hi].iter().enumerate() {
+                acc += x * k.at(self.pos - (lo + j) as f64);
+            }
+            out.push(acc);
+            self.pos += self.step;
+        }
+        let keep_from = (self.pos as usize + 1).saturating_sub(half).min(self.buf.len());
         self.buf.drain(..keep_from);
         self.pos -= keep_from as f64;
     }
@@ -85,8 +174,10 @@ mod tests {
             r.process(&[0.5; 441], &mut out);
         }
         let expected = 44_100.0 * 48_000.0 / 44_100.0;
-        assert!((out.len() as f64 - expected).abs() < 5.0, "{}", out.len());
-        assert!(out[10..].iter().all(|&s| (s - 0.5).abs() < 1e-5));
+        // the band-limited path holds back ~half its kernel (≈0.4 ms) until more input arrives
+        assert!((out.len() as f64 - expected).abs() < 60.0, "{}", out.len());
+        // (the band-limited path ramps up over its first few dozen samples)
+        assert!(out[200..].iter().all(|&s| (s - 0.5).abs() < 1e-4));
     }
 
     #[test]
@@ -152,5 +243,83 @@ mod tests {
             }
         }
         assert!(max_dev < 480.0, "queue wandered by {max_dev} samples");
+    }
+    fn sine(f: f32, rate: u32, n: usize) -> Vec<f32> {
+        // f64 phase: in f32 the phase of sample 96 000 is only accurate to ~0.016 rad, which
+        // alone makes a -50 dB noise floor.
+        (0..n).map(|i| (2.0 * std::f64::consts::PI * f as f64 * i as f64 / rate as f64).sin() as f32).collect()
+    }
+
+    fn run(r: &mut Resampler, x: &[f32], chunk: usize) -> Vec<f32> {
+        let mut out = Vec::new();
+        for c in x.chunks(chunk) {
+            r.process(c, &mut out);
+        }
+        out
+    }
+
+    /// Fit amplitude/phase of a sine at frequency f (Hz) and return the residual SNR in dB.
+    fn sine_snr(y: &[f32], f: f32, rate: u32) -> f32 {
+        let w = 2.0 * std::f64::consts::PI * f as f64 / rate as f64;
+        let (mut s, mut c) = (0f64, 0f64);
+        for (n, &v) in y.iter().enumerate() {
+            s += v as f64 * (w * n as f64).sin();
+            c += v as f64 * (w * n as f64).cos();
+        }
+        let n = y.len() as f64;
+        let (a, b) = (2.0 * s / n, 2.0 * c / n);
+        let mut err = 0f64;
+        let mut sig = 0f64;
+        for (i, &v) in y.iter().enumerate() {
+            let fit = a * (w * i as f64).sin() + b * (w * i as f64).cos();
+            err += (v as f64 - fit).powi(2);
+            sig += fit * fit;
+        }
+        (10.0 * (sig / err.max(1e-30)).log10()) as f32
+    }
+
+    #[test]
+    fn bluetooth_16k_upsampling_is_clean() {
+        // 16 kHz Bluetooth headset mic → 48 kHz. Cubic leaves images of a 6 kHz tone at
+        // 10 kHz / 22 kHz; the sinc resampler must keep them > 60 dB down.
+        let x = sine(6000.0, 16_000, 16_000);
+        let mut r = Resampler::new(16_000, 48_000);
+        let y = run(&mut r, &x, 160);
+        let y = &y[200..y.len() - 200];
+        let snr = sine_snr(y, 6000.0, 48_000);
+        assert!(snr > 60.0, "16k→48k SNR only {snr:.1} dB");
+        let y2 = run(&mut Resampler::new(16_000, 48_000), &sine(1000.0, 16_000, 16_000), 160);
+        let snr2 = sine_snr(&y2[200..y2.len() - 200], 1000.0, 48_000);
+        assert!(snr2 > 70.0, "1 kHz SNR only {snr2:.1} dB");
+    }
+
+    #[test]
+    fn downsampling_rejects_ultrasonic_noise() {
+        // 96 kHz mic: a 30 kHz tone must not fold back to 18 kHz at 48 kHz.
+        let x = sine(30_000.0, 96_000, 96_000);
+        let y = run(&mut Resampler::new(96_000, 48_000), &x, 960);
+        let y = &y[400..y.len() - 400];
+        let rms = (y.iter().map(|v| v * v).sum::<f32>() / y.len() as f32).sqrt();
+        let db = 20.0 * rms.max(1e-12).log10() - 20.0 * (0.5f32).sqrt().log10();
+        assert!(db < -60.0, "ultrasonic tone leaked at {db:.1} dB");
+        // and passes the voice band cleanly
+        let y = run(&mut Resampler::new(96_000, 48_000), &sine(3000.0, 96_000, 96_000), 960);
+        let snr = sine_snr(&y[400..y.len() - 400], 3000.0, 48_000);
+        assert!(snr > 70.0, "96k→48k SNR only {snr:.1} dB");
+    }
+
+    #[test]
+    fn sinc_path_handles_drift_scale_and_44k() {
+        let x = sine(1000.0, 44_100, 44_100 * 2);
+        let mut r = Resampler::new(44_100, 48_000);
+        let mut out = Vec::new();
+        for (i, c) in x.chunks(441).enumerate() {
+            r.set_scale(1.0 + 0.002 * ((i as f64) * 0.1).sin());
+            r.process(c, &mut out);
+        }
+        assert!((out.len() as f64 - 96_000.0).abs() < 400.0, "{}", out.len());
+        let max_step = out.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0f32, f32::max);
+        // 1 kHz full-scale sine at 48 kHz: max slope ≈ 2π·1000/48000 ≈ 0.131
+        assert!(max_step < 0.14, "discontinuity {max_step}");
     }
 }
