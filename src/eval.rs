@@ -516,8 +516,30 @@ fn eval_voice_coloration() {
 }
 
 
-/// SNR sweep: where does the model turn the voice down, and does it "pump" (gain jumping
-/// frame to frame)? Reference = the clean voice.
+/// Runs the model with explicit stage thresholds (None = library defaults).
+fn run_df_thr(input: &[f32], thr: Option<(f32, f32, f32)>) -> Vec<f32> {
+    let mut rp = RuntimeParams::default_with_ch(1).with_atten_lim(100.0);
+    if let Some((a, b, c)) = thr {
+        rp.min_db_thresh = a;
+        rp.max_db_erb_thresh = b;
+        rp.max_db_df_thresh = c;
+    }
+    let mut df = DfTract::new(DfParams::default(), &rp).unwrap();
+    let mut enh = vec![0f32; 480];
+    let mut out = Vec::with_capacity(input.len());
+    for frame in input.chunks_exact(480) {
+        df.process(
+            ArrayView2::from_shape((1, 480), frame).unwrap(),
+            ArrayViewMut2::from_shape((1, 480), &mut enh[..]).unwrap(),
+        )
+        .unwrap();
+        out.extend_from_slice(&enh);
+    }
+    out
+}
+
+/// SNR sweep: where does the model turn the voice down / make it flutter, for the library's
+/// default stage thresholds vs. alternatives — and does noise removal stay as strong?
 #[test]
 #[ignore]
 fn eval_voice_level_sweep() {
@@ -535,11 +557,23 @@ fn eval_voice_level_sweep() {
     let mut lv: Vec<(f32, usize)> = clean.chunks(480).enumerate().map(|(k, f)| (f.iter().map(|v| v * v).sum::<f32>(), k)).collect();
     lv.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
     let frames: Vec<usize> = lv.iter().take(lv.len() * 2 / 5).map(|x| x.1).filter(|&k| k > 10 && (k + 4) * 480 < len).collect();
+    // pause frames = the quietest 15 % (for measuring leftover noise)
+    let pauses: Vec<usize> = lv.iter().rev().take(lv.len() * 15 / 100).map(|x| x.1).filter(|&k| k > 10 && (k + 4) * 480 < len).collect();
     let fe = |x: &[f32], k: usize| x[k * 480..(k + 1) * 480].iter().map(|&v| (v as f64).powi(2)).sum::<f64>();
     let ref_total: f64 = frames.iter().map(|&k| fe(clean, k)).sum();
-    println!("\n=== voice level vs. background noise (Max strength) ===");
-    println!("{:<26} {:>10} {:>14} {:>16}", "noise (voice-to-noise)", "voice level", "gain flutter", "frames < -6 dB");
-    for (kind, snr) in [("pink", 40.0f32), ("pink", 30.0), ("pink", 25.0), ("pink", 20.0), ("pink", 15.0), ("pink", 10.0), ("white", 20.0), ("white", 10.0)] {
+    let d = RuntimeParams::default_with_ch(1);
+    println!(
+        "\n=== voice level vs. background noise ===\nlibrary default thresholds: min {} / erb {} / df {}",
+        d.min_db_thresh, d.max_db_erb_thresh, d.max_db_df_thresh
+    );
+    println!("{:<20} {:<26} {:>10} {:>9} {:>12} {:>12}", "noise", "thresholds", "voice", "flutter", "dips>6dB", "noise left");
+    let variants: [(&str, Option<(f32, f32, f32)>); 4] = [
+        ("library default", None),
+        ("df = erb (-10/30/30)", Some((-10.0, 30.0, 30.0))),
+        ("both 35 (-15/35/35)", Some((-15.0, 35.0, 35.0))),
+        ("always full (-15/99/99)", Some((-15.0, 99.0, 99.0))),
+    ];
+    for (kind, snr) in [("pink", 40.0f32), ("pink", 30.0), ("pink", 25.0), ("pink", 20.0), ("pink", 10.0), ("white", 20.0)] {
         let mut r = Lcg(99);
         let (mut b0, mut b1, mut b2) = (0f32, 0f32, 0f32);
         let n: Vec<f32> = (0..len)
@@ -557,20 +591,26 @@ fn eval_voice_level_sweep() {
         let pe: f64 = frames.iter().map(|&k| fe(&n, k)).sum();
         let g = ((ref_total / pe) / 10f64.powf(snr as f64 / 10.0)).sqrt() as f32;
         let input: Vec<f32> = clean.iter().zip(&n).map(|(c, v)| c + v * g).collect();
-        let out = run_with_atten(&input, 100.0, false);
-        let o = &out[crate::dsp::DF_DELAY..];
-        let total: f64 = frames.iter().map(|&k| fe(o, k)).sum();
-        let gains: Vec<f64> = frames.iter().map(|&k| 10.0 * (fe(o, k) / fe(clean, k).max(1e-12)).log10()).collect();
-        let mean = gains.iter().sum::<f64>() / gains.len() as f64;
-        let sd = (gains.iter().map(|g| (g - mean).powi(2)).sum::<f64>() / gains.len() as f64).sqrt();
-        let low = gains.iter().filter(|&&g| g < -6.0).count();
-        println!(
-            "{:<26} {:>+7.1} dB {:>11.1} dB {:>9} of {}",
-            format!("{kind} {snr} dB"),
-            10.0 * (total / ref_total).log10(),
-            sd,
-            low,
-            gains.len()
-        );
+        let noise_in: f64 = pauses.iter().map(|&k| fe(&input, k)).sum();
+        for (vname, thr) in variants {
+            let out = run_df_thr(&input, thr);
+            let o = &out[crate::dsp::DF_DELAY..];
+            let total: f64 = frames.iter().map(|&k| fe(o, k)).sum();
+            let gains: Vec<f64> = frames.iter().map(|&k| 10.0 * (fe(o, k) / fe(clean, k).max(1e-12)).log10()).collect();
+            let mean = gains.iter().sum::<f64>() / gains.len() as f64;
+            let sd = (gains.iter().map(|g| (g - mean).powi(2)).sum::<f64>() / gains.len() as f64).sqrt();
+            let low = gains.iter().filter(|&&g| g < -6.0).count();
+            let noise_out: f64 = pauses.iter().map(|&k| fe(o, k)).sum();
+            println!(
+                "{:<20} {:<26} {:>+7.1} dB {:>6.1} dB {:>5} of {:<4} {:>+8.1} dB",
+                format!("{kind} {snr} dB"),
+                vname,
+                10.0 * (total / ref_total).log10(),
+                sd,
+                low,
+                gains.len(),
+                10.0 * (noise_out / noise_in.max(1e-20)).log10()
+            );
+        }
     }
 }
