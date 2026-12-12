@@ -80,7 +80,7 @@ struct Kb {
 /// Runs the real-time pipeline exactly like the app does (10 ms hops).
 /// Returns output, per-frame lsnr, real-time factor, clicks found (pre + post).
 fn run(input: &[f32], kb: Option<Kb>) -> (Vec<f32>, Vec<f32>, f32, u64) {
-    let rp = RuntimeParams::default_with_ch(1).with_atten_lim(100.0);
+    let rp = crate::engine::model_params(100.0);
     let mut df = DfTract::new(DfParams::default(), &rp).unwrap();
     let hop = df.hop_size;
     let mut guard = ClickGuard::new(hop, SR as f32);
@@ -392,7 +392,7 @@ fn band_energy(x: &[f32], lo: f64, hi: f64, frames: &[usize]) -> f64 {
 }
 
 fn run_with_atten(input: &[f32], atten: f32, kb: bool) -> Vec<f32> {
-    let rp = RuntimeParams::default_with_ch(1).with_atten_lim(atten);
+    let rp = crate::engine::model_params(atten);
     let mut df = DfTract::new(DfParams::default(), &rp).unwrap();
     let mut guard = ClickGuard::new(480, SR as f32);
     let mut pre = crate::dsp::PreDeclick::new(SR as f32);
@@ -569,7 +569,7 @@ fn eval_voice_level_sweep() {
     println!("{:<20} {:<26} {:>10} {:>9} {:>12} {:>12}", "noise", "thresholds", "voice", "flutter", "dips>6dB", "noise left");
     let variants: [(&str, Option<(f32, f32, f32)>); 4] = [
         ("library default", None),
-        ("df = erb (-10/30/30)", Some((-10.0, 30.0, 30.0))),
+        ("df = erb (-10/30/30) = APP", Some((-10.0, 30.0, 30.0))),
         ("both 35 (-15/35/35)", Some((-15.0, 35.0, 35.0))),
         ("always full (-15/99/99)", Some((-15.0, 99.0, 99.0))),
     ];
@@ -601,6 +601,11 @@ fn eval_voice_level_sweep() {
             let sd = (gains.iter().map(|g| (g - mean).powi(2)).sum::<f64>() / gains.len() as f64).sqrt();
             let low = gains.iter().filter(|&&g| g < -6.0).count();
             let noise_out: f64 = pauses.iter().map(|&k| fe(o, k)).sum();
+            if vname.starts_with("df = erb") && snr >= 20.0 {
+                // The app's settings (engine::model_params): the voice must keep its level.
+                assert!(sd < 1.0, "voice flutters by {sd:.1} dB at {kind} {snr} dB");
+                assert!(10.0 * (total / ref_total).log10() > -1.0, "voice turned down at {kind} {snr} dB");
+            }
             println!(
                 "{:<20} {:<26} {:>+7.1} dB {:>6.1} dB {:>5} of {:<4} {:>+8.1} dB",
                 format!("{kind} {snr} dB"),

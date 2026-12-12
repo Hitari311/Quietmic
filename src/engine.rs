@@ -23,6 +23,21 @@ const MODEL_SR: u32 = 48_000;
 /// Audio kept queued for each output device; drift control holds the buffer here.
 const TARGET_QUEUE_MS: f64 = 30.0;
 
+/// DeepFilterNet runtime settings used everywhere (app and evaluation).
+///
+/// The library default skips the deep-filtering stage for frames it judges 20–30 dB "clean"
+/// while still applying its band gains, which on their own turn the voice body down. In a
+/// normal room (a little PC/fan noise) that made the voice ~5 dB quieter and flutter by ~5 dB
+/// frame to frame — "my voice sounds far away". Running both stages up to the same threshold
+/// fixes it (CI: voice level −5.0 → −0.1 dB, flutter 4.5 → 0.2 dB) with the same noise removal.
+pub fn model_params(atten_db: f32) -> RuntimeParams {
+    let mut rp = RuntimeParams::default_with_ch(1).with_atten_lim(atten_db);
+    rp.min_db_thresh = -10.0;
+    rp.max_db_erb_thresh = 30.0;
+    rp.max_db_df_thresh = 30.0;
+    rp
+}
+
 fn st(a: &AtomicU32, v: f32) {
     a.store(v.to_bits(), Ordering::Relaxed)
 }
@@ -587,7 +602,7 @@ fn dsp_loop(
     shared: &Shared,
 ) -> Result<()> {
     let mut atten = ld(&shared.atten_db);
-    let rp = RuntimeParams::default_with_ch(1).with_atten_lim(atten);
+    let rp = model_params(atten);
     let mut df = DfTract::new(DfParams::default(), &rp).context("loading DeepFilterNet3 model")?;
     let hop = df.hop_size;
     let frame_secs = hop as f32 / MODEL_SR as f32;
