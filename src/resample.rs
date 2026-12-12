@@ -152,13 +152,19 @@ impl DriftControl {
         Self { target, smoothed: target, integ: 0.0, rate: rate as f64 }
     }
 
+    /// Change the desired queue level (e.g. when the adaptive buffer grows).
+    pub fn set_target(&mut self, target_ms: f64, rate: u32) {
+        self.target = target_ms / 1000.0 * rate as f64;
+    }
+
     /// Call every ~10 ms with the number of samples currently queued; returns the ratio scale.
     pub fn update(&mut self, queued: usize) -> f64 {
         self.smoothed += (queued as f64 - self.smoothed) * 0.05;
         let err = (self.smoothed - self.target) / self.rate; // seconds
-        self.integ = (self.integ + err * 0.01).clamp(-0.002, 0.002);
-        // ±0.3 % max (≈ 5 cents of pitch — inaudible)
-        (1.0 + err * 0.1 + self.integ).clamp(0.997, 1.003)
+        // Integral term absorbs a constant clock mismatch (up to ±0.8 %).
+        self.integ = (self.integ + err * 0.01).clamp(-0.008, 0.008);
+        // ±1 % max (≈ 17 cents); in practice it settles within a few hundredths of a percent.
+        (1.0 + err * 0.1 + self.integ).clamp(0.99, 1.01)
     }
 }
 

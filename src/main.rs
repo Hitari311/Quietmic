@@ -541,7 +541,7 @@ impl eframe::App for App {
                     ui.small("Use headphones, or your speakers will feed back into the mic.");
                     ui.small(format!(
                         "You hear yourself ~{:.0} ms late, which can sound distant or echo-y even when the\nsound is fine. To judge quality, use 🎙 Test your voice → ▶ Cleaned instead.",
-                        engine::latency_ms(self.s.keyboard_mode) + 20.0
+                        engine::latency_ms(self.s.keyboard_mode, self.shared.buffer_ms()) + 20.0
                     ));
                 }
                 #[cfg(windows)]
@@ -613,11 +613,12 @@ impl eframe::App for App {
                         .clicked()
                     {
                         let text = format!(
-                            "QuietMic {}\nrunning: {}  status: {}\ndevices: {}\nglitches: {}  CPU: {:.0}% of a core  voice SNR: {:.0} dB\nmic clipped frames: {}\nerror: {}\nsettings: {}",
+                            "QuietMic {}\nrunning: {}  status: {}\ndevices: {}\nbuffer: {:.0} ms  glitches: {}  CPU: {:.0}% of a core  voice SNR: {:.0} dB\nmic clipped frames: {}\nerror: {}\nsettings: {}",
                             build_id(),
                             self.running(),
                             self.shared.status(),
                             self.shared.info().replace('\n', " | "),
+                            self.shared.buffer_ms(),
                             self.shared.glitches(),
                             self.shared.load() * 100.0,
                             self.shared.lsnr(),
@@ -666,10 +667,11 @@ impl eframe::App for App {
                 let status = self.shared.status();
                 let load = self.shared.load();
                 ui.label(format!(
-                    "Status: {status}   ·   voice SNR {:.0} dB   ·   CPU {:.0}% of a core   ·   glitches {}",
+                    "Status: {status}   ·   voice SNR {:.0} dB   ·   CPU {:.0}% of a core   ·   glitches {}   ·   buffer {:.0} ms",
                     self.shared.lsnr().clamp(-15.0, 40.0),
                     load * 100.0,
-                    self.shared.glitches()
+                    self.shared.glitches(),
+                    self.shared.buffer_ms()
                 ))
                 .on_hover_text("Glitches = moments the audio buffer ran dry or overflowed. If this keeps rising while you talk, your voice may sound choppy or robotic: close heavy apps, and set mic and CABLE to 48 kHz in Windows Sound settings.");
                 if clip_warn {
@@ -681,7 +683,7 @@ impl eframe::App for App {
                 if self.running() {
                     ui.small(format!(
                         "Added delay ≈ {:.0} ms{}",
-                        engine::latency_ms(self.s.keyboard_mode),
+                        engine::latency_ms(self.s.keyboard_mode, self.shared.buffer_ms()),
                         if self.s.keyboard_mode { " (keyboard mode adds ~41 ms)" } else { "" }
                     ));
                 }

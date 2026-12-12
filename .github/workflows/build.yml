@@ -21,7 +21,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Test
-        run: cargo test --release
+        run: cargo test --release -- --nocapture
       - name: Evaluate on real speech with keyboard clicks
         continue-on-error: true
         shell: bash

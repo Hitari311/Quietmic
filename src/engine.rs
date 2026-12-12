@@ -68,6 +68,10 @@ pub struct Shared {
     pub underruns: AtomicU64,
     /// Audio thrown away because the queue grew far too large (should stay 0).
     pub drops: AtomicU64,
+    /// Current cable buffer target (ms) — adapts to the device and to glitches.
+    buffer_ms: AtomicU32,
+    /// Largest request the cable's audio callback has made (samples).
+    out_cb_max: AtomicU32,
     /// 10 ms frames where the raw mic hit full scale (distortion before any processing).
     pub clipped_frames: AtomicU64,
     pub model_ready: AtomicBool,
@@ -105,6 +109,8 @@ impl Shared {
             gate_open: AtomicBool::new(true),
             underruns: AtomicU64::new(0),
             drops: AtomicU64::new(0),
+            buffer_ms: AtomicU32::new(0),
+            out_cb_max: AtomicU32::new(0),
             clipped_frames: AtomicU64::new(0),
             model_ready: AtomicBool::new(false),
             device_error: AtomicBool::new(false),
@@ -121,6 +127,7 @@ impl Shared {
         st(&s.atten_db, 100.0);
         st(&s.gate_thresh_db, 0.0);
         st(&s.volume, 1.0);
+        st(&s.buffer_ms, TARGET_QUEUE_MS as f32);
         st(&s.click_duck_db, 30.0);
         st(&s.click_onset, crate::dsp::onset_from_sensitivity(0.0));
         Arc::new(s)
@@ -201,6 +208,9 @@ impl Shared {
         let a = self.rec_raw.lock().map(|v| v.clone()).unwrap_or_default();
         let b = self.rec_clean.lock().map(|v| v.clone()).unwrap_or_default();
         (a, b)
+    }
+    pub fn buffer_ms(&self) -> f32 {
+        ld(&self.buffer_ms)
     }
     /// Audible glitches since start (buffer ran dry or overflowed).
     pub fn glitches(&self) -> u64 {
@@ -306,6 +316,7 @@ impl Engine {
     ) -> Result<Self> {
         shared.device_error.store(false, Ordering::Relaxed);
         shared.reset_meters();
+        shared.out_cb_max.store(0, Ordering::Relaxed);
 
         let in_dev = find_device(true, input).context("opening microphone")?;
         let out = open_out(output).context("opening output device")?;
@@ -512,17 +523,65 @@ where
     Ok(stream)
 }
 
+/// The output device callback's logic (shared by the real device stream and the tests).
+#[derive(Default)]
+pub(crate) struct OutputState {
+    primed: bool,
+}
+
+impl OutputState {
+    /// Fills `out` (mono) from the queue. Counts underruns/drops on the main output.
+    pub(crate) fn fill(&mut self, cons: &mut Consumer<f32>, out: &mut [f32], rate: usize, main: bool, shared: &Shared) {
+        let queued = cons.slots();
+        let needed = out.len();
+        if main {
+            shared.out_cb_max.fetch_max(needed as u32, Ordering::Relaxed);
+        }
+        // Start (or restart after running dry) only once ~3/4 of the target is queued, and at
+        // least one full request, so a device that asks for big chunks never starves.
+        let target = ld(&shared.buffer_ms).max(10.0) as usize;
+        let prebuffer = (target * 3 / 4 * rate / 1000).max(needed);
+        let max_queue = (target * 4).max(200) * rate / 1000;
+        if queued > max_queue + needed {
+            // Emergency only (e.g. after a long stall): drop back to the normal level.
+            if let Ok(c) = cons.read_chunk(queued - max_queue / 6) {
+                c.commit_all();
+            }
+            if main {
+                shared.drops.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if !self.primed && cons.slots() >= prebuffer {
+            self.primed = true;
+        }
+        for o in out.iter_mut() {
+            *o = if self.primed {
+                match cons.pop() {
+                    Ok(s) => s,
+                    Err(_) => {
+                        self.primed = false;
+                        if main {
+                            shared.underruns.fetch_add(1, Ordering::Relaxed);
+                        }
+                        0.0
+                    }
+                }
+            } else {
+                0.0
+            };
+        }
+    }
+}
+
 fn build_output_any(o: &OutSide, cons: Consumer<f32>, main: bool, shared: Arc<Shared>) -> Result<Stream> {
     let rate = o.cfg.sample_rate.0 as usize;
-    // Normal level is held near TARGET_QUEUE_MS by drift control in the DSP thread (no audio is
-    // ever cut for that). Only if something goes badly wrong (a stall) do we drop audio.
-    let max_queue = rate * 200 / 1000;
-    let prebuffer = rate * (TARGET_QUEUE_MS as usize) / 2 / 1000;
+    // The queue is held near the (adaptive) buffer target by drift control in the DSP thread; no
+    // audio is ever cut for that. Only after a real stall do we drop audio.
     match o.sup.sample_format() {
-        SampleFormat::F32 => build_output::<f32>(&o.dev, &o.cfg, cons, prebuffer, max_queue, main, shared),
-        SampleFormat::I16 => build_output::<i16>(&o.dev, &o.cfg, cons, prebuffer, max_queue, main, shared),
-        SampleFormat::U16 => build_output::<u16>(&o.dev, &o.cfg, cons, prebuffer, max_queue, main, shared),
-        SampleFormat::I32 => build_output::<i32>(&o.dev, &o.cfg, cons, prebuffer, max_queue, main, shared),
+        SampleFormat::F32 => build_output::<f32>(&o.dev, &o.cfg, cons, rate, main, shared),
+        SampleFormat::I16 => build_output::<i16>(&o.dev, &o.cfg, cons, rate, main, shared),
+        SampleFormat::U16 => build_output::<u16>(&o.dev, &o.cfg, cons, rate, main, shared),
+        SampleFormat::I32 => build_output::<i32>(&o.dev, &o.cfg, cons, rate, main, shared),
         f => Err(anyhow!("unsupported output sample format {f:?}")),
     }
 }
@@ -531,8 +590,7 @@ fn build_output<T>(
     dev: &Device,
     cfg: &StreamConfig,
     mut cons: Consumer<f32>,
-    prebuffer: usize,
-    max_queue: usize,
+    rate: usize,
     main: bool,
     shared: Arc<Shared>,
 ) -> Result<Stream>
@@ -541,39 +599,15 @@ where
 {
     let ch = (cfg.channels as usize).max(1);
     let err_shared = shared.clone();
-    let mut primed = false;
+    let mut state = OutputState::default();
+    let mut mono: Vec<f32> = Vec::with_capacity(8192);
     let stream = dev.build_output_stream(
         cfg,
         move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
-            let queued = cons.slots();
-            let needed = data.len() / ch;
-            if queued > max_queue + needed {
-                // Emergency only (e.g. after a long stall): drop back to the normal level.
-                if let Ok(c) = cons.read_chunk(queued - max_queue / 6) {
-                    c.commit_all();
-                }
-                if main {
-                    shared.drops.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            if !primed && cons.slots() >= prebuffer {
-                primed = true;
-            }
-            for frame in data.chunks_mut(ch) {
-                let s = if primed {
-                    match cons.pop() {
-                        Ok(s) => s,
-                        Err(_) => {
-                            primed = false;
-                            if main {
-                                shared.underruns.fetch_add(1, Ordering::Relaxed);
-                            }
-                            0.0
-                        }
-                    }
-                } else {
-                    0.0
-                };
+            let frames = data.len() / ch;
+            mono.resize(frames, 0.0);
+            state.fill(&mut cons, &mut mono, rate, main, &shared);
+            for (frame, &s) in data.chunks_mut(ch).zip(mono.iter()) {
                 let v = T::from_sample(s);
                 for x in frame.iter_mut() {
                     *x = v;
@@ -627,6 +661,12 @@ fn dsp_loop(
     // dropping/inserting audio, which is what made voices sound "robotic".
     let mut drift_out = DriftControl::new(TARGET_QUEUE_MS, out_rate);
     let mut drift_mon = DriftControl::new(TARGET_QUEUE_MS, mon_rate);
+    // Adaptive buffer: sized to the cable's callback size, grown on every glitch, slowly shrunk
+    // back after a quiet minute (like a call app's jitter buffer).
+    let mut extra_ms = 0.0f64;
+    let mut seen_underruns = shared.underruns.load(Ordering::Relaxed);
+    let mut calm_since = Instant::now();
+    let mut last_target = TARGET_QUEUE_MS;
     // Ring capacities as created in Engine::start (1 s each).
     let out_cap = out_rate as usize;
     let mon_cap = mon_rate as usize;
@@ -769,6 +809,30 @@ fn dsp_loop(
         }
         pending.drain(..start);
 
+        // --- adaptive buffer target
+        let cb_ms = shared.out_cb_max.load(Ordering::Relaxed) as f64 * 1000.0 / out_rate as f64;
+        let u = shared.underruns.load(Ordering::Relaxed);
+        if u > seen_underruns {
+            seen_underruns = u;
+            extra_ms = (extra_ms + 15.0).min(150.0);
+            calm_since = Instant::now();
+        } else if extra_ms > 0.0 && calm_since.elapsed() >= Duration::from_secs(60) {
+            extra_ms = (extra_ms - 5.0).max(0.0);
+            calm_since = Instant::now();
+        }
+        let target = TARGET_QUEUE_MS.max(cb_ms * 1.5 + 10.0) + extra_ms;
+        if (target - last_target).abs() >= 1.0 {
+            if target > last_target + 4.0 {
+                crate::platform::log(&format!(
+                    "cable buffer → {target:.0} ms (device asks for {cb_ms:.0} ms at a time; +{extra_ms:.0} ms after glitches)"
+                ));
+            }
+            drift_out.set_target(target, out_rate);
+            drift_mon.set_target(target, mon_rate);
+            st(&shared.buffer_ms, target as f32);
+            last_target = target;
+        }
+
         push_all(&mut out_prod, &out_buf);
         out_buf.clear();
         rs_out.set_scale(drift_out.update(out_cap - out_prod.slots()));
@@ -848,14 +912,14 @@ pub fn write_wav16(path: &std::path::Path, samples: &[f32], rate: u32) -> std::i
 }
 
 /// Approximate end-to-end delay added by QuietMic (ms), excluding the devices' own buffers.
-pub fn latency_ms(keyboard_mode: bool) -> f32 {
+pub fn latency_ms(keyboard_mode: bool, buffer_ms: f32) -> f32 {
     let model = crate::dsp::DF_DELAY as f32 / 48.0;
     let kb = if keyboard_mode {
         (crate::dsp::keyboard_delay(480) + crate::dsp::PRE_DELAY) as f32 / 48.0
     } else {
         0.0
     };
-    model + kb + TARGET_QUEUE_MS as f32 + 10.0
+    model + kb + buffer_ms + 10.0
 }
 
 
@@ -1092,5 +1156,75 @@ mod tests {
         let m1 = (2.5 * 48_000.0) as usize;
         let muted_peak = out[m0..m1].iter().fold(0f32, |m, s| m.max(s.abs()));
         assert!(muted_peak < 1e-3, "mute leaked {muted_peak}");
+    }
+    /// Real-time simulation of the "robotic voice on Telegram" case: a virtual cable that asks for
+    /// audio in big 2048-sample (43 ms) chunks. With a fixed 30 ms buffer that starves on every
+    /// request; the adaptive buffer must settle and then stay glitch-free.
+    #[test]
+    fn big_cable_callbacks_do_not_glitch() {
+        crate::platform::boost_current_thread(); // 1 ms timer resolution on Windows
+        let shared = Shared::new();
+        let (mut in_p, in_c) = RingBuffer::<f32>::new(48_000);
+        let (out_p, mut out_c) = RingBuffer::<f32>::new(48_000);
+        let running = Arc::new(AtomicBool::new(true));
+        let worker = {
+            let (shared, running) = (shared.clone(), running.clone());
+            std::thread::spawn(move || dsp_loop(in_c, out_p, None, 48_000, 48_000, 48_000, &running, &shared))
+        };
+        let t0 = Instant::now();
+        while !shared.model_ready.load(Ordering::Relaxed) {
+            assert!(t0.elapsed() < Duration::from_secs(60), "model never loaded");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let wait_until = |t: Instant| {
+            while Instant::now() < t {
+                std::thread::sleep(Duration::from_micros(500));
+            }
+        };
+        let start = Instant::now();
+        let device = {
+            let (shared, running) = (shared.clone(), running.clone());
+            std::thread::spawn(move || {
+                crate::platform::boost_current_thread();
+                let mut st = OutputState::default();
+                let mut buf = vec![0f32; 2048];
+                let mut n = 0u64;
+                while running.load(Ordering::Relaxed) {
+                    n += 1;
+                    let due = start + Duration::from_secs_f64(n as f64 * 2048.0 / 48_000.0);
+                    while Instant::now() < due {
+                        std::thread::sleep(Duration::from_micros(500));
+                    }
+                    st.fill(&mut out_c, &mut buf, 48_000, true, &shared);
+                }
+            })
+        };
+        let secs = 8usize;
+        let mut settled_at = None;
+        for chunk in 0..secs * 100 {
+            wait_until(start + Duration::from_millis(chunk as u64 * 10));
+            for i in 0..480 {
+                let t = (chunk * 480 + i) as f32 / 48_000.0;
+                let v = 0.3 * (2.0 * std::f32::consts::PI * 220.0 * t).sin();
+                let _ = in_p.push(v);
+            }
+            worker.thread().unpark();
+            if chunk == 400 {
+                settled_at = Some(shared.underruns.load(Ordering::Relaxed));
+            }
+        }
+        running.store(false, Ordering::Relaxed);
+        worker.thread().unpark();
+        worker.join().unwrap().unwrap();
+        device.join().unwrap();
+        let total = shared.underruns.load(Ordering::Relaxed);
+        let late = total - settled_at.unwrap();
+        println!(
+            "underruns: {total} total, {late} after settling; buffer adapted to {:.0} ms; drops {}",
+            shared.buffer_ms(),
+            shared.drops.load(Ordering::Relaxed)
+        );
+        assert!(shared.buffer_ms() > 43.0, "buffer did not adapt: {}", shared.buffer_ms());
+        assert!(late <= 1, "{late} glitches after the buffer settled");
     }
 }
