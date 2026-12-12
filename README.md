@@ -98,6 +98,14 @@ well as DeepFilterNet alone does; the pre-model declicker mainly helps with cris
 
 ## Build
 
+The window's top-right corner shows the build ID (e.g. `0.1.0 build 1a2b3c4`) — mention it when
+reporting a problem.
+
+Tests (`cargo test --release`, run in CI on Windows) include an end-to-end run of the real
+processing thread with the AI model: 3 s of audio at 44.1 kHz while toggling noise suppression,
+keyboard mode and mute, checking for cuts/jumps, wrong length, clipping and mute leaks.
+
+
 GitHub Actions builds and tests `quietmic.exe` on every push, runs the real-speech evaluation,
 and uploads before/after WAVs ("QuietMic-eval-audio") so you can listen. Locally: install Rust,
 then `cargo build --release`. The model is embedded in the exe; no Python, PyTorch or internet needed.
