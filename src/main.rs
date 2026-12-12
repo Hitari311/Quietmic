@@ -607,6 +607,27 @@ impl eframe::App for App {
                         .checkbox(&mut self.s.close_to_tray, "Closing the window keeps QuietMic running in the tray")
                         .on_hover_text("Right-click the tray icon to show the window, toggle noise suppression, or quit.")
                         .changed();
+                    if ui
+                        .button("📋 Copy diagnostics")
+                        .on_hover_text("Copies build, devices, settings, glitches and CPU load — paste it when reporting a problem")
+                        .clicked()
+                    {
+                        let text = format!(
+                            "QuietMic {}\nrunning: {}  status: {}\ndevices: {}\nglitches: {}  CPU: {:.0}% of a core  voice SNR: {:.0} dB\nmic clipped frames: {}\nerror: {}\nsettings: {}",
+                            build_id(),
+                            self.running(),
+                            self.shared.status(),
+                            self.shared.info().replace('\n', " | "),
+                            self.shared.glitches(),
+                            self.shared.load() * 100.0,
+                            self.shared.lsnr(),
+                            self.shared.clipped_frames.load(Ordering::Relaxed),
+                            self.error.clone().or_else(|| self.shared.error()).unwrap_or_else(|| "none".into()),
+                            serde_json::to_string(&self.s).unwrap_or_default()
+                        );
+                        ui.output_mut(|o| o.copied_text = text);
+                        self.note = Some("Diagnostics copied to the clipboard.".into());
+                    }
                     if ui.button("📂 Open log folder").on_hover_text("quietmic.log: starts, errors, reconnects. Attach it when reporting a problem.").clicked() {
                         if let Some(d) = platform::app_dir() {
                             platform::open_folder(&d);

@@ -584,8 +584,8 @@ fn eval_voice_level_sweep() {
     let variants: [(&str, Option<(f32, f32, f32)>, Option<f32>); 5] = [
         ("library default", None, None),
         ("df = erb (-10/30/30)", Some((-10.0, 30.0, 30.0)), None),
-        ("APP + post-filter 0.02", Some((-10.0, 30.0, 30.0)), Some(0.02)),
-        ("APP + post-filter 0.05", Some((-10.0, 30.0, 30.0)), Some(0.05)),
+        ("old APP + post-filter 0.02", Some((-10.0, 30.0, 30.0)), Some(0.02)),
+        ("old APP + post-filter 0.05", Some((-10.0, 30.0, 30.0)), Some(0.05)),
         ("APP (-5/30/30)", Some((-5.0, 30.0, 30.0)), None),
     ];
     for (kind, snr) in [("pink", 40.0f32), ("pink", 30.0), ("pink", 25.0), ("pink", 20.0), ("pink", 10.0), ("white", 20.0)] {
