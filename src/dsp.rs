@@ -197,6 +197,8 @@ pub struct DetParams {
     /// 1 ms high-band energy must exceed `ratio` × the 200 ms median…
     pub ratio: f32,
     /// …and `onset` × the loudest of the previous 4 ms (clicks start instantly; speech ramps).
+    /// (At runtime the user's sensitivity setting is passed to `feed` instead.)
+    #[allow(dead_code)]
     pub onset: f32,
     /// High-pass cutoff of the detection band.
     pub fc: f32,
@@ -295,6 +297,7 @@ impl ClickDetector {
 }
 
 /// Offline helper (evaluation): all click positions in a signal.
+#[cfg(test)]
 pub fn detect_clicks(x: &[f32], sr: f32, p: DetParams) -> Vec<i64> {
     let mut d = ClickDetector::new(sr, p);
     let mut out = VecDeque::new();
@@ -346,6 +349,7 @@ impl PreDeclick {
 
     /// `out` receives `input` delayed by `PRE_DELAY` samples with clicks removed.
     /// Replace the detector settings (used by the evaluation to compare variants).
+    #[cfg(test)]
     pub fn set_detector(&mut self, p: DetParams, sr: f32) {
         self.det = ClickDetector::new(sr, p);
         self.det.confirm = PRE_CONFIRM_BLOCKS;

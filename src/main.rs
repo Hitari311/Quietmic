@@ -525,6 +525,15 @@ impl eframe::App for App {
                 if self.s.monitor {
                     ui.small("Use headphones, or your speakers will feed back into the mic.");
                 }
+                #[cfg(windows)]
+                {
+                    let hk = self.hotkeys.as_ref().map_or(false, |h| h.registered);
+                    if hk {
+                        ui.small("Hotkeys: Ctrl+Shift+M mute · Ctrl+Shift+N noise suppression (work in any app)");
+                    } else {
+                        ui.small("Hotkeys unavailable (another app is using Ctrl+Shift+M / N). Use the tray menu instead.");
+                    }
+                }
 
                 ui.collapsing("🎙 Test your voice", |ui| {
                     ui.small("Records 6 seconds. Talk (and type) normally, then compare in your headphones.");
