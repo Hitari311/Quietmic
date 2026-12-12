@@ -156,3 +156,35 @@ mod tests {
         assert!(s.starts_with("20"));
     }
 }
+
+/// QuietMic icon as RGBA pixels (`size`×`size`): teal disc (grey when off) with a white mic.
+/// Used for the window, taskbar and tray.
+pub fn icon_rgba(on: bool, size: usize) -> Vec<u8> {
+    let n = size;
+    let sc = n as f32 / 32.0;
+    let mut px = vec![0u8; n * n * 4];
+    let (r, g, b) = if on { (32u8, 178u8, 150u8) } else { (120u8, 120u8, 120u8) };
+    for y in 0..n {
+        for x in 0..n {
+            // work in 32-unit coordinates
+            let (fx, fy) = ((x as f32 + 0.5) / sc - 16.0, (y as f32 + 0.5) / sc - 16.0);
+            let d = (fx * fx + fy * fy).sqrt();
+            let a = ((15.5 - d) * sc).clamp(0.0, 1.0);
+            if a <= 0.0 {
+                continue;
+            }
+            let i = (y * n + x) * 4;
+            let capsule = fx.abs() <= 4.0
+                && (-9.0..=3.0).contains(&fy)
+                && !(fy < -5.0 && (fx * fx + (fy + 5.0) * (fy + 5.0)) > 16.0)
+                && !(fy > -1.0 && (fx * fx + (fy + 1.0) * (fy + 1.0)) > 16.0);
+            let stand = (fx.abs() <= 1.0 && (4.0..=9.0).contains(&fy)) || (fx.abs() <= 5.0 && (9.0..=10.5).contains(&fy));
+            let (cr, cg, cb) = if capsule || stand { (255, 255, 255) } else { (r, g, b) };
+            px[i] = cr;
+            px[i + 1] = cg;
+            px[i + 2] = cb;
+            px[i + 3] = (a * 255.0) as u8;
+        }
+    }
+    px
+}

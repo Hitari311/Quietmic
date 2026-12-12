@@ -732,7 +732,12 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([500.0, 600.0])
             .with_min_inner_size([440.0, 420.0])
-            .with_title("QuietMic"),
+            .with_title("QuietMic")
+            .with_icon(std::sync::Arc::new(egui::IconData {
+                rgba: platform::icon_rgba(true, 64),
+                width: 64,
+                height: 64,
+            })),
         ..Default::default()
     };
     eframe::run_native(
