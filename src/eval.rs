@@ -425,13 +425,29 @@ fn run_with_atten(input: &[f32], atten: f32, kb: bool) -> Vec<f32> {
 #[test]
 #[ignore]
 fn eval_voice_coloration() {
-    let path = std::env::var("QUIETMIC_EVAL_WAV").expect("set QUIETMIC_EVAL_WAV");
-    let speech = load_wav(&path);
-    let len = speech.len() / 480 * 480;
-    let (clean, _, _, _) = run(&speech[..len], None);
-    // clean-ish voice in a quiet room (light hiss)
+    // Genuinely clean, unprocessed studio/audiobook speech (VoiceBank + LibriSpeech samples).
+    // (Feeding the model its own output would show no change at all.)
+    let Ok(list) = std::env::var("QUIETMIC_EVAL_CLEAN") else {
+        println!("(no clean speech files; skipping coloration)");
+        return;
+    };
+    let mut clean = Vec::new();
+    for f in list.split(';').filter(|f| !f.is_empty()) {
+        if let Ok(x) = std::panic::catch_unwind(|| load_wav(f)) {
+            let pk = x.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
+            clean.extend(x.iter().map(|v| v * 0.5 / pk));
+            clean.extend(std::iter::repeat(0.0).take(SR / 4));
+        }
+    }
+    if clean.len() < SR * 2 {
+        println!("(clean speech too short; skipping coloration)");
+        return;
+    }
+    let len = clean.len() / 480 * 480;
+    println!("\n(coloration test on {:.1} s of clean speech)", len as f32 / SR as f32);
+    // the voice in a quiet room (light hiss, like a decent mic)
     let mut rng = Lcg(77);
-    let input: Vec<f32> = clean.iter().map(|&v| v + 0.001 * rng.next()).collect();
+    let input: Vec<f32> = clean[..len].iter().map(|&v| v + 0.001 * rng.next()).collect();
     // speech frames = the loudest 40 % of 10 ms frames of the input
     let mut lv: Vec<(f32, usize)> = input.chunks(480).enumerate().map(|(k, f)| (f.iter().map(|v| v * v).sum::<f32>(), k)).collect();
     lv.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());

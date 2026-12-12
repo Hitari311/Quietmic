@@ -33,6 +33,18 @@ jobs:
           cd ..
           if [ -n "$T" ]; then export QUIETMIC_EVAL_TYPING="$PWD/typing/${T#./}"; echo "using typing file: $QUIETMIC_EVAL_TYPING"; fi
           if [ -n "$H" ]; then export QUIETMIC_EVAL_TYPING_HUMAN="$H"; echo "human typing files: $H"; fi
+          # Clean, unprocessed speech for the voice-coloration test (VoiceBank 48 kHz + LibriSpeech)
+          mkdir -p clean && C=""
+          for u in \
+            https://huggingface.co/datasets/mrfakename/noisy-speech-files/resolve/main/clean_testset_wav/p232_002.wav \
+            https://huggingface.co/datasets/mrfakename/noisy-speech-files/resolve/main/clean_testset_wav/p232_012.wav \
+            https://huggingface.co/datasets/mrfakename/noisy-speech-files/resolve/main/clean_testset_wav/p232_022.wav \
+            https://huggingface.co/spaces/AudioLLMs/AudioBench-Leaderboard-Extend/resolve/2e7bc8b4f1151845b4f24bd6abea29079eb2a239/examples/2ASR/LibriSpeech-Test-Clean/sample_1.wav; do
+            f="clean/$(basename "$u")"
+            if curl -sfL --max-time 60 -o "$f" "$u" && [ "$(head -c 4 "$f")" = "RIFF" ]; then C="$C$(cygpath -w "$PWD/$f");"; fi
+          done
+          echo "clean speech files: $C"
+          if [ -n "$C" ]; then export QUIETMIC_EVAL_CLEAN="$C"; fi
           QUIETMIC_EVAL_WAV="$PWD/noisy.wav" cargo test --release eval -- --ignored --nocapture
       - name: Upload evaluation audio (listen to before/after)
         if: always()
