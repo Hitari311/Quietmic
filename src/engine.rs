@@ -904,10 +904,12 @@ fn host_loop(rx: std::sync::mpsc::Receiver<HostCmd>, shared: Arc<Shared>) {
     let mut last_glitch_log: Option<Instant> = None;
     let mut last_load_log: Option<Instant> = None;
 
+    let last_fail: std::cell::RefCell<String> = std::cell::RefCell::new(String::new());
     let try_start = |cfg: &RunConfig, engine: &mut Option<Engine>, retry_at: &mut Option<Instant>| {
         *engine = None;
         match Engine::start(cfg.input.as_deref(), cfg.output.as_deref(), cfg.monitor.as_deref(), shared.clone()) {
             Ok(e) => {
+                last_fail.borrow_mut().clear();
                 crate::platform::log(&format!("started: {}", e.info.replace('\n', " | ")));
                 if let Ok(mut g) = shared.info.lock() {
                     *g = e.info.clone();
@@ -917,7 +919,12 @@ fn host_loop(rx: std::sync::mpsc::Receiver<HostCmd>, shared: Arc<Shared>) {
                 *retry_at = None;
             }
             Err(e) => {
-                crate::platform::log(&format!("start failed: {e:#}"));
+                // Retries happen every 3 s; only log when the reason changes.
+                let msg = format!("{e:#}");
+                if *last_fail.borrow() != msg {
+                    crate::platform::log(&format!("start failed (retrying every 3 s): {msg}"));
+                    *last_fail.borrow_mut() = msg;
+                }
                 shared.set_error(Some(format!("{e:#}")));
                 shared.set_status("Waiting for device…");
                 *retry_at = Some(Instant::now() + Duration::from_secs(3));
