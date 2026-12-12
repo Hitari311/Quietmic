@@ -460,16 +460,49 @@ fn eval_voice_coloration() {
         print!(" {:>9}", b.2);
     }
     println!();
-    let ref_bands: Vec<f64> = bands.iter().map(|b| band_energy(&input, b.0, b.1, &frames)).collect();
-    let ref_total: f64 = frames.iter().map(|&k| input[k * 480..(k + 1) * 480].iter().map(|&v| (v as f64).powi(2)).sum::<f64>()).sum();
-    for (name, atten, kb) in [
-        ("Max (100 dB)", 100.0f32, false),
-        ("Balanced (60 dB)", 60.0, false),
-        ("Natural (30 dB)", 30.0, false),
-        ("Max + keyboard mode", 100.0, true),
+    // Reference = the clean voice itself (no noise), so the numbers show what happens to the
+    // VOICE: negative = that part of the voice got quieter (dull/thin/"far away").
+    let clean_only: Vec<f32> = clean[..len].to_vec();
+    let ref_bands: Vec<f64> = bands.iter().map(|b| band_energy(&clean_only, b.0, b.1, &frames)).collect();
+    let ref_total: f64 = frames.iter().map(|&k| clean_only[k * 480..(k + 1) * 480].iter().map(|&v| (v as f64).powi(2)).sum::<f64>()).sum();
+    // Fan / PC-like noise: pink noise (Paul Kellet filter) at a given voice-to-noise ratio.
+    let pink = |snr_db: f32| -> Vec<f32> {
+        let mut r = Lcg(1234);
+        let (mut b0, mut b1, mut b2) = (0f32, 0f32, 0f32);
+        let n: Vec<f32> = (0..len)
+            .map(|_| {
+                let w = r.next();
+                b0 = 0.99765 * b0 + w * 0.0990460;
+                b1 = 0.96300 * b1 + w * 0.2965164;
+                b2 = 0.57000 * b2 + w * 1.0526913;
+                b0 + b1 + b2 + w * 0.1848
+            })
+            .collect();
+        let pe: f32 = frames.iter().map(|&k| n[k * 480..(k + 1) * 480].iter().map(|v| v * v).sum::<f32>()).sum();
+        let g = ((ref_total as f32 / pe) / 10f32.powf(snr_db / 10.0)).sqrt();
+        clean_only.iter().zip(&n).map(|(c, v)| c + v * g).collect()
+    };
+    let quiet_in = input.clone();
+    let fan20 = pink(20.0);
+    let fan10 = pink(10.0);
+    let fan5 = pink(5.0);
+    for (name, atten, kb, inp) in [
+        ("quiet room, Max", 100.0f32, false, &quiet_in),
+        ("quiet room, Max + keyboard mode", 100.0, true, &quiet_in),
+        ("fan noise 20 dB, Max", 100.0, false, &fan20),
+        ("fan noise 10 dB, Max", 100.0, false, &fan10),
+        ("fan noise 10 dB, Balanced", 60.0, false, &fan10),
+        ("fan noise 10 dB, Natural", 30.0, false, &fan10),
+        ("fan noise 5 dB, Max", 100.0, false, &fan5),
+        ("fan noise 5 dB, Natural", 30.0, false, &fan5),
+        ("UNPROCESSED fan 10 dB (for scale)", -1.0, false, &fan10),
     ] {
-        let out = run_with_atten(&input, atten, kb);
-        let d = crate::dsp::DF_DELAY + if kb { crate::dsp::keyboard_delay(480) + crate::dsp::PRE_DELAY } else { 0 };
+        let out = if atten < 0.0 { inp.clone() } else { run_with_atten(inp, atten, kb) };
+        let kb = kb && atten >= 0.0;
+        let atten = atten.max(0.0);
+        let _ = atten;
+        let d = if name.starts_with("UNPROCESSED") { 0 } else { crate::dsp::DF_DELAY }
+            + if kb { crate::dsp::keyboard_delay(480) + crate::dsp::PRE_DELAY } else { 0 };
         let aligned: Vec<f32> = out[d..].to_vec();
         let fr: Vec<usize> = frames.iter().copied().filter(|&k| (k + 1) * 480 <= aligned.len()).collect();
         let total: f64 = fr.iter().map(|&k| aligned[k * 480..(k + 1) * 480].iter().map(|&v| (v as f64).powi(2)).sum::<f64>()).sum();
