@@ -32,7 +32,10 @@ const TARGET_QUEUE_MS: f64 = 30.0;
 /// fixes it (CI: voice level −5.0 → −0.1 dB, flutter 4.5 → 0.2 dB) with the same noise removal.
 pub fn model_params(atten_db: f32) -> RuntimeParams {
     let mut rp = RuntimeParams::default_with_ch(1).with_atten_lim(atten_db);
-    rp.min_db_thresh = -10.0;
+    // Frames the model rates below −5 dB local SNR are treated as pure noise. CI: up to 6 dB more
+    // noise removed in pauses (white 20 dB: −26.5 → −32.9 dB) with the voice, including soft
+    // syllables and word endings, unchanged to within 0.1 dB.
+    rp.min_db_thresh = -5.0;
     rp.max_db_erb_thresh = 30.0;
     rp.max_db_df_thresh = 30.0;
     rp

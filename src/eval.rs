@@ -583,10 +583,10 @@ fn eval_voice_level_sweep() {
     println!("{:<20} {:<26} {:>10} {:>9} {:>12} {:>12} {:>11}", "noise", "thresholds", "voice", "flutter", "dips>6dB", "noise left", "soft voice");
     let variants: [(&str, Option<(f32, f32, f32)>, Option<f32>); 5] = [
         ("library default", None, None),
-        ("df = erb (-10/30/30) = APP", Some((-10.0, 30.0, 30.0)), None),
+        ("df = erb (-10/30/30)", Some((-10.0, 30.0, 30.0)), None),
         ("APP + post-filter 0.02", Some((-10.0, 30.0, 30.0)), Some(0.02)),
         ("APP + post-filter 0.05", Some((-10.0, 30.0, 30.0)), Some(0.05)),
-        ("APP, quiet = noise (-5/30/30)", Some((-5.0, 30.0, 30.0)), None),
+        ("APP (-5/30/30)", Some((-5.0, 30.0, 30.0)), None),
     ];
     for (kind, snr) in [("pink", 40.0f32), ("pink", 30.0), ("pink", 25.0), ("pink", 20.0), ("pink", 10.0), ("white", 20.0)] {
         let mut r = Lcg(99);
@@ -616,7 +616,7 @@ fn eval_voice_level_sweep() {
             let sd = (gains.iter().map(|g| (g - mean).powi(2)).sum::<f64>() / gains.len() as f64).sqrt();
             let low = gains.iter().filter(|&&g| g < -6.0).count();
             let noise_out: f64 = pauses.iter().map(|&k| fe(o, k)).sum();
-            if vname.starts_with("df = erb") && snr >= 20.0 {
+            if vname.starts_with("APP") && snr >= 20.0 {
                 // The app's settings (engine::model_params): the voice must keep its level.
                 assert!(sd < 1.0, "voice flutters by {sd:.1} dB at {kind} {snr} dB");
                 assert!(10.0 * (total / ref_total).log10() > -1.0, "voice turned down at {kind} {snr} dB");
