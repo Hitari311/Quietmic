@@ -514,3 +514,63 @@ fn eval_voice_coloration() {
         println!();
     }
 }
+
+
+/// SNR sweep: where does the model turn the voice down, and does it "pump" (gain jumping
+/// frame to frame)? Reference = the clean voice.
+#[test]
+#[ignore]
+fn eval_voice_level_sweep() {
+    let Ok(list) = std::env::var("QUIETMIC_EVAL_CLEAN") else { return };
+    let mut clean = Vec::new();
+    for f in list.split(';').filter(|f| !f.is_empty()) {
+        if let Ok(x) = std::panic::catch_unwind(|| load_wav(f)) {
+            let pk = x.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
+            clean.extend(x.iter().map(|v| v * 0.5 / pk));
+            clean.extend(std::iter::repeat(0.0).take(SR / 4));
+        }
+    }
+    let len = clean.len() / 480 * 480;
+    let clean = &clean[..len];
+    let mut lv: Vec<(f32, usize)> = clean.chunks(480).enumerate().map(|(k, f)| (f.iter().map(|v| v * v).sum::<f32>(), k)).collect();
+    lv.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+    let frames: Vec<usize> = lv.iter().take(lv.len() * 2 / 5).map(|x| x.1).filter(|&k| k > 10 && (k + 4) * 480 < len).collect();
+    let fe = |x: &[f32], k: usize| x[k * 480..(k + 1) * 480].iter().map(|&v| (v as f64).powi(2)).sum::<f64>();
+    let ref_total: f64 = frames.iter().map(|&k| fe(clean, k)).sum();
+    println!("\n=== voice level vs. background noise (Max strength) ===");
+    println!("{:<26} {:>10} {:>14} {:>16}", "noise (voice-to-noise)", "voice level", "gain flutter", "frames < -6 dB");
+    for (kind, snr) in [("pink", 40.0f32), ("pink", 30.0), ("pink", 25.0), ("pink", 20.0), ("pink", 15.0), ("pink", 10.0), ("white", 20.0), ("white", 10.0)] {
+        let mut r = Lcg(99);
+        let (mut b0, mut b1, mut b2) = (0f32, 0f32, 0f32);
+        let n: Vec<f32> = (0..len)
+            .map(|_| {
+                let w = r.next();
+                if kind == "white" {
+                    return w;
+                }
+                b0 = 0.99765 * b0 + w * 0.0990460;
+                b1 = 0.96300 * b1 + w * 0.2965164;
+                b2 = 0.57000 * b2 + w * 1.0526913;
+                b0 + b1 + b2 + w * 0.1848
+            })
+            .collect();
+        let pe: f64 = frames.iter().map(|&k| fe(&n, k)).sum();
+        let g = ((ref_total / pe) / 10f64.powf(snr as f64 / 10.0)).sqrt() as f32;
+        let input: Vec<f32> = clean.iter().zip(&n).map(|(c, v)| c + v * g).collect();
+        let out = run_with_atten(&input, 100.0, false);
+        let o = &out[crate::dsp::DF_DELAY..];
+        let total: f64 = frames.iter().map(|&k| fe(o, k)).sum();
+        let gains: Vec<f64> = frames.iter().map(|&k| 10.0 * (fe(o, k) / fe(clean, k).max(1e-12)).log10()).collect();
+        let mean = gains.iter().sum::<f64>() / gains.len() as f64;
+        let sd = (gains.iter().map(|g| (g - mean).powi(2)).sum::<f64>() / gains.len() as f64).sqrt();
+        let low = gains.iter().filter(|&&g| g < -6.0).count();
+        println!(
+            "{:<26} {:>+7.1} dB {:>11.1} dB {:>9} of {}",
+            format!("{kind} {snr} dB"),
+            10.0 * (total / ref_total).log10(),
+            sd,
+            low,
+            gains.len()
+        );
+    }
+}
