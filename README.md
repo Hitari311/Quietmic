@@ -109,8 +109,11 @@ Measured in CI on real speech with synthetic key clicks (see `src/eval.rs`):
    syllables aren't chopped. CI result with 10 real human typing recordings: **typing while you're
    silent is completely muted** (0 of 1059 frames audible, vs 17 with DeepFilterNet alone).
 
-Honest limits: with real keyboards, keystrokes that land *while you talk* are handled about as
-well as DeepFilterNet alone does; the pre-model declicker mainly helps with crisp clicks.
+Keystrokes while you talk: the voice-level fix below also fixed these (the model had been skipping
+its deep-filtering stage around keystrokes). CI, error vs. the ideal output, lower is better:
+10 real human typing recordings +7.7 → −6.9 dB; recorded key sounds −2.9 → −11.9 dB. The pre-model
+declicker is now neutral during speech; it stays on because it takes typing-while-silent from
+16 leaked frames to 0.
 
 ## Build
 
