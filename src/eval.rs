@@ -356,3 +356,112 @@ fn typing_while_silent(t: &[f32], len: usize) {
         report(name, &o);
     }
 }
+
+/// Plain RBJ biquad for band measurements.
+struct Biquad {
+    b: [f64; 3],
+    a: [f64; 2],
+    z: [f64; 4],
+}
+
+impl Biquad {
+    fn new(kind: &str, fc: f64) -> Self {
+        let w = 2.0 * std::f64::consts::PI * fc / SR as f64;
+        let (sn, cs) = w.sin_cos();
+        let al = sn / (2.0 * std::f64::consts::FRAC_1_SQRT_2);
+        let a0 = 1.0 + al;
+        let b = if kind == "lp" {
+            [(1.0 - cs) / 2.0, 1.0 - cs, (1.0 - cs) / 2.0]
+        } else {
+            [(1.0 + cs) / 2.0, -(1.0 + cs), (1.0 + cs) / 2.0]
+        };
+        Self { b: [b[0] / a0, b[1] / a0, b[2] / a0], a: [-2.0 * cs / a0, (1.0 - al) / a0], z: [0.0; 4] }
+    }
+    fn tick(&mut self, x: f64) -> f64 {
+        let y = self.b[0] * x + self.b[1] * self.z[0] + self.b[2] * self.z[1] - self.a[0] * self.z[2] - self.a[1] * self.z[3];
+        self.z = [x, self.z[0], y, self.z[2]];
+        y
+    }
+}
+
+/// Energy of `x` in [lo, hi) Hz over the given 10 ms frames (4th-order band-pass).
+fn band_energy(x: &[f32], lo: f64, hi: f64, frames: &[usize]) -> f64 {
+    let mut f = [Biquad::new("hp", lo), Biquad::new("hp", lo), Biquad::new("lp", hi), Biquad::new("lp", hi)];
+    let y: Vec<f64> = x.iter().map(|&v| f.iter_mut().fold(v as f64, |acc, b| b.tick(acc))).collect();
+    frames.iter().map(|&k| y[k * 480..((k + 1) * 480).min(y.len())].iter().map(|v| v * v).sum::<f64>()).sum()
+}
+
+fn run_with_atten(input: &[f32], atten: f32, kb: bool) -> Vec<f32> {
+    let rp = RuntimeParams::default_with_ch(1).with_atten_lim(atten);
+    let mut df = DfTract::new(DfParams::default(), &rp).unwrap();
+    let mut guard = ClickGuard::new(480, SR as f32);
+    let mut pre = crate::dsp::PreDeclick::new(SR as f32);
+    let mut declicked = vec![0f32; 480];
+    let mut enh = vec![0f32; 480];
+    let mut out = Vec::with_capacity(input.len());
+    for frame in input.chunks_exact(480) {
+        let model_in: &[f32] = if kb {
+            pre.process(frame, &mut declicked, 25.0, 30.0, true);
+            &declicked
+        } else {
+            frame
+        };
+        let l = df
+            .process(
+                ArrayView2::from_shape((1, 480), model_in).unwrap(),
+                ArrayViewMut2::from_shape((1, 480), &mut enh[..]).unwrap(),
+            )
+            .unwrap();
+        if kb {
+            guard.process(&mut enh, frame, l, 0.0, 0.0, 25.0);
+        }
+        out.extend_from_slice(&enh);
+    }
+    out
+}
+
+/// "My voice sounds far away": how much does the model change the level and tonal balance of
+/// an already clean voice (per band), at each strength preset and with keyboard mode?
+#[test]
+#[ignore]
+fn eval_voice_coloration() {
+    let path = std::env::var("QUIETMIC_EVAL_WAV").expect("set QUIETMIC_EVAL_WAV");
+    let speech = load_wav(&path);
+    let len = speech.len() / 480 * 480;
+    let (clean, _, _, _) = run(&speech[..len], None);
+    // clean-ish voice in a quiet room (light hiss)
+    let mut rng = Lcg(77);
+    let input: Vec<f32> = clean.iter().map(|&v| v + 0.001 * rng.next()).collect();
+    // speech frames = the loudest 40 % of 10 ms frames of the input
+    let mut lv: Vec<(f32, usize)> = input.chunks(480).enumerate().map(|(k, f)| (f.iter().map(|v| v * v).sum::<f32>(), k)).collect();
+    lv.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+    let mut frames: Vec<usize> = lv.iter().take(lv.len() * 2 / 5).map(|x| x.1).filter(|&k| k > 10 && k + 20 < lv.len()).collect();
+    frames.sort();
+    let bands = [(60.0, 250.0, "bass"), (250.0, 1000.0, "body"), (1000.0, 3000.0, "presence"), (3000.0, 6000.0, "clarity"), (6000.0, 12000.0, "air"), (12000.0, 20000.0, "top")];
+    println!("\n=== voice coloration: change on a clean voice (0 dB = untouched) ===");
+    print!("{:<34} {:>8}", "configuration", "level");
+    for b in &bands {
+        print!(" {:>9}", b.2);
+    }
+    println!();
+    let ref_bands: Vec<f64> = bands.iter().map(|b| band_energy(&input, b.0, b.1, &frames)).collect();
+    let ref_total: f64 = frames.iter().map(|&k| input[k * 480..(k + 1) * 480].iter().map(|&v| (v as f64).powi(2)).sum::<f64>()).sum();
+    for (name, atten, kb) in [
+        ("Max (100 dB)", 100.0f32, false),
+        ("Balanced (60 dB)", 60.0, false),
+        ("Natural (30 dB)", 30.0, false),
+        ("Max + keyboard mode", 100.0, true),
+    ] {
+        let out = run_with_atten(&input, atten, kb);
+        let d = crate::dsp::DF_DELAY + if kb { crate::dsp::keyboard_delay(480) + crate::dsp::PRE_DELAY } else { 0 };
+        let aligned: Vec<f32> = out[d..].to_vec();
+        let fr: Vec<usize> = frames.iter().copied().filter(|&k| (k + 1) * 480 <= aligned.len()).collect();
+        let total: f64 = fr.iter().map(|&k| aligned[k * 480..(k + 1) * 480].iter().map(|&v| (v as f64).powi(2)).sum::<f64>()).sum();
+        print!("{:<34} {:>+6.1} dB", name, 10.0 * (total / ref_total).log10());
+        for (i, b) in bands.iter().enumerate() {
+            let e = band_energy(&aligned, b.0, b.1, &fr);
+            print!(" {:>+6.1} dB", 10.0 * (e / ref_bands[i].max(1e-20)).log10());
+        }
+        println!();
+    }
+}
