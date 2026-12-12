@@ -115,6 +115,12 @@ its deep-filtering stage around keystrokes). CI, error vs. the ideal output, low
 declicker is now neutral during speech; it stays on because it takes typing-while-silent from
 16 leaked frames to 0.
 
+## Analysing a voice test
+
+`tools/analyze_voice_test.py original.wav cleaned.wav` (Python 3 + numpy + scipy) reports dropouts,
+waveform cuts, clipping, level, how much of each frequency band of the voice was kept, and level
+flutter — the usual causes of "robotic", "choppy" or "far away" complaints.
+
 ## Build
 
 The window's top-right corner shows the build ID (e.g. `0.1.0 build 1a2b3c4`) — mention it when
