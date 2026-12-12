@@ -296,16 +296,6 @@ impl ClickDetector {
     }
 }
 
-/// Offline helper (evaluation): all click positions in a signal.
-#[cfg(test)]
-pub fn detect_clicks(x: &[f32], sr: f32, p: DetParams) -> Vec<i64> {
-    let mut d = ClickDetector::new(sr, p);
-    let mut out = VecDeque::new();
-    for chunk in x.chunks(480) {
-        d.feed(chunk, p.onset, &mut out);
-    }
-    out.into_iter().collect()
-}
 
 /// Delay the pre-declicker adds before the model (10 ms).
 pub const PRE_DELAY: usize = 480;
