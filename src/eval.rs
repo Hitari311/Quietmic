@@ -516,6 +516,10 @@ fn eval_voice_coloration() {
 }
 
 
+fn fe0(x: &[f32], k: usize) -> f64 {
+    x[k * 480..(k + 1) * 480].iter().map(|&v| (v as f64).powi(2)).sum::<f64>()
+}
+
 /// Runs the model with explicit stage thresholds (None = library defaults).
 fn run_df_cfg(input: &[f32], thr: Option<(f32, f32, f32)>, post_filter: Option<f32>) -> Vec<f32> {
     let mut rp = RuntimeParams::default_with_ch(1).with_atten_lim(100.0);
@@ -560,16 +564,23 @@ fn eval_voice_level_sweep() {
     let mut lv: Vec<(f32, usize)> = clean.chunks(480).enumerate().map(|(k, f)| (f.iter().map(|v| v * v).sum::<f32>(), k)).collect();
     lv.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
     let frames: Vec<usize> = lv.iter().take(lv.len() * 2 / 5).map(|x| x.1).filter(|&k| k > 10 && (k + 4) * 480 < len).collect();
+    // soft speech = frames ranked 40–70 % by clean energy (quiet syllables, word endings)
+    let soft: Vec<usize> = lv[lv.len() * 2 / 5..lv.len() * 7 / 10]
+        .iter()
+        .map(|x| x.1)
+        .filter(|&k| k > 10 && (k + 4) * 480 < len && fe0(clean, k) > 1e-6)
+        .collect();
     // pause frames = the quietest 15 % (for measuring leftover noise)
     let pauses: Vec<usize> = lv.iter().rev().take(lv.len() * 15 / 100).map(|x| x.1).filter(|&k| k > 10 && (k + 4) * 480 < len).collect();
     let fe = |x: &[f32], k: usize| x[k * 480..(k + 1) * 480].iter().map(|&v| (v as f64).powi(2)).sum::<f64>();
     let ref_total: f64 = frames.iter().map(|&k| fe(clean, k)).sum();
+    let soft_ref: f64 = soft.iter().map(|&k| fe(clean, k)).sum();
     let d = RuntimeParams::default_with_ch(1);
     println!(
         "\n=== voice level vs. background noise ===\nlibrary default thresholds: min {} / erb {} / df {}",
         d.min_db_thresh, d.max_db_erb_thresh, d.max_db_df_thresh
     );
-    println!("{:<20} {:<26} {:>10} {:>9} {:>12} {:>12}", "noise", "thresholds", "voice", "flutter", "dips>6dB", "noise left");
+    println!("{:<20} {:<26} {:>10} {:>9} {:>12} {:>12} {:>11}", "noise", "thresholds", "voice", "flutter", "dips>6dB", "noise left", "soft voice");
     let variants: [(&str, Option<(f32, f32, f32)>, Option<f32>); 5] = [
         ("library default", None, None),
         ("df = erb (-10/30/30) = APP", Some((-10.0, 30.0, 30.0)), None),
@@ -610,15 +621,17 @@ fn eval_voice_level_sweep() {
                 assert!(sd < 1.0, "voice flutters by {sd:.1} dB at {kind} {snr} dB");
                 assert!(10.0 * (total / ref_total).log10() > -1.0, "voice turned down at {kind} {snr} dB");
             }
+            let soft_out: f64 = soft.iter().map(|&k| fe(o, k)).sum();
             println!(
-                "{:<20} {:<26} {:>+7.1} dB {:>6.1} dB {:>5} of {:<4} {:>+8.1} dB",
+                "{:<20} {:<26} {:>+7.1} dB {:>6.1} dB {:>5} of {:<4} {:>+8.1} dB {:>+8.1} dB",
                 format!("{kind} {snr} dB"),
                 vname,
                 10.0 * (total / ref_total).log10(),
                 sd,
                 low,
                 gains.len(),
-                10.0 * (noise_out / noise_in.max(1e-20)).log10()
+                10.0 * (noise_out / noise_in.max(1e-20)).log10(),
+                10.0 * (soft_out / soft_ref.max(1e-20)).log10()
             );
         }
     }
