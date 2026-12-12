@@ -90,28 +90,32 @@ fn settings_path() -> Option<PathBuf> {
 }
 
 fn load_settings() -> Settings {
-    let mut s: Settings = settings_path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let text = settings_path().and_then(|p| std::fs::read_to_string(p).ok());
+    let (mut s, migrated) = parse_settings(text.as_deref());
     if s.output.is_none() {
         s.output = engine::guess_cable_output();
     }
-    if s.version < 2 {
-        if (s.gate_thresh_db + 5.0).abs() < 1e-3 {
-            s.gate_thresh_db = 0.0; // old default → new default; keep values the user chose
-        }
-    }
-    if s.version < 3 {
-        if (s.click_sensitivity - 0.5).abs() < 1e-3 {
-            s.click_sensitivity = 0.0;
-        }
-    }
-    if s.version < SETTINGS_VERSION {
-        s.version = SETTINGS_VERSION;
+    if migrated {
         save_settings(&s);
     }
     s
+}
+
+/// Parses a settings file (None / garbage → defaults) and migrates old defaults to new ones,
+/// keeping any value the user chose themselves. Returns (settings, whether it was migrated).
+fn parse_settings(text: Option<&str>) -> (Settings, bool) {
+    let mut s: Settings = text.and_then(|t| serde_json::from_str(t).ok()).unwrap_or_default();
+    if s.version >= SETTINGS_VERSION {
+        return (s, false);
+    }
+    if s.version < 2 && (s.gate_thresh_db + 5.0).abs() < 1e-3 {
+        s.gate_thresh_db = 0.0; // old default → new default
+    }
+    if s.version < 3 && (s.click_sensitivity - 0.5).abs() < 1e-3 {
+        s.click_sensitivity = 0.0;
+    }
+    s.version = SETTINGS_VERSION;
+    (s, true)
 }
 
 /// Saves the noise-suppression on/off state right away (used by the tray menu and hotkeys,
@@ -732,4 +736,51 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| Box::new(App::new(&cc.egui_ctx, minimized, Some(lock)))),
     )
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    #[test]
+    fn missing_or_corrupt_file_gives_defaults() {
+        let (s, m) = parse_settings(None);
+        assert_eq!(s.version, SETTINGS_VERSION);
+        assert!(!m);
+        let (s, _) = parse_settings(Some("{ this is not json"));
+        assert_eq!(s.strength_db, Settings::default().strength_db);
+        assert!(s.keyboard_mode);
+    }
+
+    #[test]
+    fn old_defaults_are_migrated() {
+        // a v1 file (no "version" field) written with the old defaults
+        let old = r#"{"enabled":true,"strength_db":100.0,"gate_thresh_db":-5.0,"click_sensitivity":0.5,"keyboard_mode":true}"#;
+        let (s, m) = parse_settings(Some(old));
+        assert!(m);
+        assert_eq!(s.version, SETTINGS_VERSION);
+        assert_eq!(s.gate_thresh_db, 0.0);
+        assert_eq!(s.click_sensitivity, 0.0);
+        assert!(s.close_to_tray, "fields missing from old files get their defaults");
+    }
+
+    #[test]
+    fn user_choices_are_kept() {
+        let old = r#"{"gate_thresh_db":4.0,"click_sensitivity":0.8,"strength_db":42.0,"input":"My Mic"}"#;
+        let (s, _) = parse_settings(Some(old));
+        assert_eq!(s.gate_thresh_db, 4.0);
+        assert_eq!(s.click_sensitivity, 0.8);
+        assert_eq!(s.strength_db, 42.0);
+        assert_eq!(s.input.as_deref(), Some("My Mic"));
+    }
+
+    #[test]
+    fn current_version_round_trips_unchanged() {
+        let mut d = Settings::default();
+        d.gate_thresh_db = -5.0; // a deliberate user value equal to an OLD default
+        let text = serde_json::to_string(&d).unwrap();
+        let (s, m) = parse_settings(Some(&text));
+        assert!(!m);
+        assert_eq!(s.gate_thresh_db, -5.0, "must not be 'migrated' again");
+    }
 }
