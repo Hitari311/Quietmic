@@ -308,6 +308,16 @@ impl Engine {
         let out = open_out(output).context("opening output device")?;
         let in_name = in_dev.name().unwrap_or_default();
         let out_name = out.dev.name().unwrap_or_default();
+        // Never record from the cable we write to (e.g. Windows' default mic set to
+        // "CABLE Output" so Discord picks it up): that is a feedback loop (echo → howl).
+        {
+            let n = in_name.to_lowercase();
+            if n.contains("cable output") || n.contains("voicemeeter out") || (is_virtual_cable(&n) && is_virtual_cable(&out_name)) {
+                return Err(anyhow!(
+                    "the microphone is the virtual cable (\"{in_name}\"), which would loop your voice back. Choose your real microphone in QuietMic (or set it as the Windows default recording device)."
+                ));
+            }
+        }
 
         let in_sup = in_dev.default_input_config().context("mic config")?;
         let in_cfg: StreamConfig = in_sup.config();
