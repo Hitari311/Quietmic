@@ -1001,17 +1001,27 @@ fn host_loop(rx: std::sync::mpsc::Receiver<HostCmd>, shared: Arc<Shared>) {
 mod tests {
     use super::*;
 
-    /// Runs the real DSP thread (model included) on 3 s of 44.1 kHz audio while toggling
-    /// noise suppression and keyboard mode, and checks the output stream is sane.
     #[test]
     fn dsp_loop_end_to_end() {
+        e2e(44_100);
+    }
+
+    /// Bluetooth headset mics often run at 16 kHz (exercises the band-limited resampler).
+    #[test]
+    fn dsp_loop_end_to_end_bluetooth_16k() {
+        e2e(16_000);
+    }
+
+    /// Runs the real DSP thread (model included) on 3 s of audio at `rate` while toggling
+    /// noise suppression, keyboard mode and mute, and checks the output stream is sane.
+    fn e2e(rate: usize) {
         let shared = Shared::new();
-        let (mut in_p, in_c) = RingBuffer::<f32>::new(44_100);
+        let (mut in_p, in_c) = RingBuffer::<f32>::new(rate);
         let (out_p, mut out_c) = RingBuffer::<f32>::new(48_000);
         let running = Arc::new(AtomicBool::new(true));
         let worker = {
             let (shared, running) = (shared.clone(), running.clone());
-            std::thread::spawn(move || dsp_loop(in_c, out_p, None, 44_100, 48_000, 48_000, &running, &shared))
+            std::thread::spawn(move || dsp_loop(in_c, out_p, None, rate as u32, 48_000, 48_000, &running, &shared))
         };
         let t0 = Instant::now();
         while !shared.model_ready.load(Ordering::Relaxed) {
@@ -1019,22 +1029,22 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
 
-        let total = 44_100 * 3;
+        let total = rate * 3;
         let mut seed = 1u32;
         let mut out = Vec::new();
         let mut fed = 0usize;
         while fed < total {
             // toggle things at fixed points
             match fed {
-                f if f == 44_100 / 2 => shared.enabled.store(false, Ordering::Relaxed),
-                f if f == 44_100 => shared.enabled.store(true, Ordering::Relaxed),
-                f if f == 44_100 * 3 / 2 => shared.keyboard_mode.store(false, Ordering::Relaxed),
-                f if f == 44_100 * 2 => shared.muted.store(true, Ordering::Relaxed),
-                f if f == 44_100 * 5 / 2 => shared.muted.store(false, Ordering::Relaxed),
+                f if f == rate / 2 => shared.enabled.store(false, Ordering::Relaxed),
+                f if f == rate => shared.enabled.store(true, Ordering::Relaxed),
+                f if f == rate * 3 / 2 => shared.keyboard_mode.store(false, Ordering::Relaxed),
+                f if f == rate * 2 => shared.muted.store(true, Ordering::Relaxed),
+                f if f == rate * 5 / 2 => shared.muted.store(false, Ordering::Relaxed),
                 _ => {}
             }
-            for _ in 0..441 {
-                let t = fed as f32 / 44_100.0;
+            for _ in 0..rate / 100 {
+                let t = fed as f32 / rate as f32;
                 seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 let noise = ((seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 0.02;
                 let voice = 0.3 * (2.0 * std::f32::consts::PI * 220.0 * t).sin() * (0.6 + 0.4 * (6.0 * t).sin());
@@ -1045,7 +1055,7 @@ mod tests {
             }
             // Wait until the DSP thread has taken this chunk, so the toggles above line up with
             // the audio actually being processed.
-            while in_p.slots() < 44_100 {
+            while in_p.slots() < rate {
                 std::thread::sleep(Duration::from_micros(100));
             }
             while let Ok(s) = out_c.pop() {
