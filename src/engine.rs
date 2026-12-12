@@ -971,3 +971,81 @@ fn host_loop(rx: std::sync::mpsc::Receiver<HostCmd>, shared: Arc<Shared>) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs the real DSP thread (model included) on 3 s of 44.1 kHz audio while toggling
+    /// noise suppression and keyboard mode, and checks the output stream is sane.
+    #[test]
+    fn dsp_loop_end_to_end() {
+        let shared = Shared::new();
+        let (mut in_p, in_c) = RingBuffer::<f32>::new(44_100);
+        let (out_p, mut out_c) = RingBuffer::<f32>::new(48_000);
+        let running = Arc::new(AtomicBool::new(true));
+        let worker = {
+            let (shared, running) = (shared.clone(), running.clone());
+            std::thread::spawn(move || dsp_loop(in_c, out_p, None, 44_100, 48_000, 48_000, &running, &shared))
+        };
+        let t0 = Instant::now();
+        while !shared.model_ready.load(Ordering::Relaxed) {
+            assert!(t0.elapsed() < Duration::from_secs(60), "model never loaded");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let total = 44_100 * 3;
+        let mut seed = 1u32;
+        let mut out = Vec::new();
+        let mut fed = 0usize;
+        while fed < total {
+            // toggle things at fixed points
+            match fed {
+                f if f == 44_100 / 2 => shared.enabled.store(false, Ordering::Relaxed),
+                f if f == 44_100 => shared.enabled.store(true, Ordering::Relaxed),
+                f if f == 44_100 * 3 / 2 => shared.keyboard_mode.store(false, Ordering::Relaxed),
+                f if f == 44_100 * 2 => shared.muted.store(true, Ordering::Relaxed),
+                f if f == 44_100 * 5 / 2 => shared.muted.store(false, Ordering::Relaxed),
+                _ => {}
+            }
+            for _ in 0..441 {
+                let t = fed as f32 / 44_100.0;
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = ((seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 0.02;
+                let voice = 0.3 * (2.0 * std::f32::consts::PI * 220.0 * t).sin() * (0.6 + 0.4 * (6.0 * t).sin());
+                while in_p.push(voice + noise).is_err() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                fed += 1;
+            }
+            // Wait until the DSP thread has taken this chunk, so the toggles above line up with
+            // the audio actually being processed.
+            while in_p.slots() < 44_100 {
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            while let Ok(s) = out_c.pop() {
+                out.push(s);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        while let Ok(s) = out_c.pop() {
+            out.push(s);
+        }
+        running.store(false, Ordering::Relaxed);
+        worker.join().unwrap().unwrap();
+
+        assert!(out.iter().all(|s| s.is_finite()), "non-finite output");
+        assert!(out.iter().all(|s| s.abs() <= 1.0), "output exceeds full scale");
+        let expected = 48_000.0 * 3.0;
+        let ratio = out.len() as f32 / expected;
+        assert!((0.97..=1.01).contains(&ratio), "got {} samples, expected ~{expected}", out.len());
+        // No sudden jumps (cut/inserted audio) anywhere, including across all the toggles.
+        let max_step = out.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0f32, f32::max);
+        assert!(max_step < 0.2, "discontinuity of {max_step}");
+        // Mute section is silent (after its fade and the pipeline delay).
+        let m0 = (2.0 * 48_000.0) as usize + 48_000 / 5;
+        let m1 = (2.5 * 48_000.0) as usize;
+        let muted_peak = out[m0..m1].iter().fold(0f32, |m, s| m.max(s.abs()));
+        assert!(muted_peak < 1e-3, "mute leaked {muted_peak}");
+    }
+}
