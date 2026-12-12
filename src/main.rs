@@ -77,6 +77,14 @@ impl Default for Settings {
 /// v3: click sensitivity 0 (only crisp clicks; CI: zero false hits on speech).
 const SETTINGS_VERSION: u32 = 3;
 
+/// Build identifier: the GitHub commit this exe was built from (set by Actions), or "dev".
+pub(crate) fn build_id() -> String {
+    match option_env!("GITHUB_SHA") {
+        Some(sha) if sha.len() >= 7 => format!("{} build {}", env!("CARGO_PKG_VERSION"), &sha[..7]),
+        _ => format!("{} dev", env!("CARGO_PKG_VERSION")),
+    }
+}
+
 fn settings_path() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("QuietMic").join("settings.json"))
 }
@@ -365,6 +373,9 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     ui.heading("QuietMic");
                     ui.label("AI noise suppression");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.small(build_id()).on_hover_text("Mention this when reporting a problem");
+                    });
                 });
                 ui.add_space(6.0);
 
@@ -708,7 +719,7 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     };
     let minimized = std::env::args().any(|a| a == "--minimized");
-    platform::log(&format!("QuietMic {} starting{}", env!("CARGO_PKG_VERSION"), if minimized { " (minimized)" } else { "" }));
+    platform::log(&format!("QuietMic {} starting{}", build_id(), if minimized { " (minimized)" } else { "" }));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([500.0, 600.0])
