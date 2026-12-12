@@ -535,6 +535,17 @@ impl eframe::App for App {
                     }
                 }
 
+                ui.collapsing("❓ Setup for Discord / Telegram", |ui| {
+                    ui.label("1. Here: Send to = \"CABLE Input (VB-Audio Virtual Cable)\", then Start.");
+                    ui.label("2. Discord → Settings → Voice & Video:");
+                    ui.label("     Input device = \"CABLE Output\"   ·   Noise Suppression = None");
+                    ui.label("     (optional) Echo Cancellation & Automatic Gain Control off if your voice pumps");
+                    ui.label("3. Telegram: in its call / voice settings (also reachable during a call),");
+                    ui.label("     Microphone = \"CABLE Output\"   ·   turn off its noise suppression if it has one");
+                    ui.label("4. Windows: keep your real headphones/speakers as the default playback device.");
+                    ui.small("Two noise suppressors in a row (QuietMic + the app's own) often sound robotic.");
+                });
+
                 ui.collapsing("🎙 Test your voice", |ui| {
                     ui.small("Records 6 seconds. Talk (and type) normally, then compare in your headphones.");
                     if let Some(p) = self.shared.recording_progress() {
