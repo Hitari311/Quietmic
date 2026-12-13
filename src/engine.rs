@@ -582,11 +582,21 @@ where
 }
 
 /// The output device callback's logic (shared by the real device stream and the tests).
-#[derive(Default)]
 pub(crate) struct OutputState {
     primed: bool,
     /// Samples left in the fade-in after (re)starting.
     fade_in: usize,
+    /// After an emergency trim: the audio that would have played next, crossfaded into the
+    /// audio after the cut (fixed size: no allocation in the device callback).
+    xf: [f32; 128],
+    xf_len: usize,
+    xf_pos: usize,
+}
+
+impl Default for OutputState {
+    fn default() -> Self {
+        Self { primed: false, fade_in: 0, xf: [0.0; 128], xf_len: 0, xf_pos: 0 }
+    }
 }
 
 impl OutputState {
@@ -611,8 +621,19 @@ impl OutputState {
         let prebuffer = (target * 3 / 4 * rate / 1000).max(needed);
         let max_queue = (target * 4).max(200) * rate / 1000;
         if queued > max_queue + needed {
-            // Emergency only (e.g. after a long stall): drop back to the normal level.
-            if let Ok(c) = cons.read_chunk(queued - max_queue / 6) {
+            // Emergency only (e.g. after a long stall): drop back to the normal level, with a
+            // short crossfade over the cut.
+            let drop_n = queued - max_queue / 6;
+            self.xf_len = 0;
+            self.xf_pos = 0;
+            if self.primed {
+                let k = ramp.min(self.xf.len()).min(drop_n);
+                for slot in self.xf.iter_mut().take(k) {
+                    *slot = cons.pop().unwrap_or(0.0);
+                }
+                self.xf_len = k;
+            }
+            if let Ok(c) = cons.read_chunk(drop_n - self.xf_len) {
                 c.commit_all();
             }
             if main {
@@ -657,6 +678,11 @@ impl OutputState {
                 if i >= from {
                     s *= (end - i - 1) as f32 / (end - from) as f32;
                 }
+            }
+            if self.xf_pos < self.xf_len {
+                let g = (self.xf_pos + 1) as f32 / (self.xf_len + 1) as f32;
+                s = s * g + self.xf[self.xf_pos] * (1.0 - g);
+                self.xf_pos += 1;
             }
             if self.fade_in > 0 {
                 s *= 1.0 - self.fade_in as f32 / ramp as f32;
@@ -1559,6 +1585,33 @@ mod tests {
         st.fill(&mut c, &mut out, 48_000, true, &shared);
         assert_eq!(shared.drops.load(Ordering::Relaxed), 1);
         assert!(c.slots() < 10_000, "backlog should be cut back, {} left", c.slots());
+    }
+
+    #[test]
+    fn emergency_trim_crossfades_over_the_cut() {
+        let shared = Shared::new();
+        let mut st = OutputState::default();
+        let (mut p, mut c) = RingBuffer::<f32>::new(96_000);
+        let sine = |i: usize| 0.5 * (2.0 * std::f32::consts::PI * 200.0 * i as f32 / 48_000.0).sin();
+        let mut n = 0;
+        while n < 2_000 {
+            p.push(sine(n)).unwrap();
+            n += 1;
+        }
+        let mut out = vec![0f32; 480];
+        let mut all = Vec::new();
+        st.fill(&mut c, &mut out, 48_000, true, &shared); // primed
+        all.extend_from_slice(&out);
+        while n < 40_100 {
+            p.push(sine(n)).unwrap(); // a stall: ~800 ms pile up (cut lands mid-waveform)
+            n += 1;
+        }
+        st.fill(&mut c, &mut out, 48_000, true, &shared);
+        all.extend_from_slice(&out);
+        assert_eq!(shared.drops.load(Ordering::Relaxed), 1);
+        // 200 Hz at 0.5 moves ≤ 0.013 per sample; a hard cut would jump up to ~1.0.
+        let step = all.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0f32, f32::max);
+        assert!(step < 0.03, "cut clicked: {step}");
     }
 
     #[test]
