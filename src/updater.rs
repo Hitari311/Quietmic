@@ -212,7 +212,8 @@ impl Updater {
                     g.status = Status::Waiting;
                 }
             }
-            if token_changed && enabled && g.status == Status::NeedsToken {
+            // A new token: check right away if the last check failed for lack of a good one.
+            if token_changed && enabled && !token.is_empty() && matches!(g.status, Status::NeedsToken | Status::Failed(_)) {
                 drop(g);
                 self.check_now();
             }
@@ -392,11 +393,7 @@ fn check_and_install(mine: &str, token: &str, exe: &Path, progress: impl Fn(Stat
         return Err(e.into());
     }
     swap_in(exe, &tmp)?;
-    let notes = http_get(&format!("https://api.github.com/repos/{REPO}/compare/{mine}...{}", rel.commit), token, "application/vnd.github+json")
-        .ok()
-        .filter(|(c, _)| *c == 200)
-        .map(|(_, b)| parse_compare(&String::from_utf8_lossy(&b)))
-        .unwrap_or_default();
+    let notes = whats_new(mine, &rel.commit, token).unwrap_or_default();
     Ok(Some((short, notes)))
 }
 
@@ -491,6 +488,13 @@ fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
     Err(last.unwrap_or_else(|| std::io::Error::other("rename failed")))
 }
 
+/// What changed between two builds (None if GitHub couldn't say, e.g. a dev build's commit).
+fn whats_new(mine: &str, release: &str, token: &str) -> Option<Vec<String>> {
+    let url = format!("https://api.github.com/repos/{REPO}/compare/{mine}...{release}");
+    let (code, body) = http_get(&url, token, "application/vnd.github+json").ok()?;
+    (code == 200).then(|| parse_compare(&String::from_utf8_lossy(&body)))
+}
+
 /// Commit subjects from GitHub's compare API, newest first, at most 20 (+ "…and N more").
 pub fn parse_compare(json: &str) -> Vec<String> {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else { return Vec::new() };
@@ -502,7 +506,7 @@ pub fn parse_compare(json: &str) -> Vec<String> {
                 .filter_map(|c| c["commit"]["message"].as_str())
                 .map(|m| m.lines().next().unwrap_or("").trim().to_string())
                 // Leave out merges and test/CI-only changes; users care about the app.
-                .filter(|m| !m.is_empty() && !["Merge ", "Eval", "CI", "Test"].iter().any(|p| m.starts_with(p)))
+                .filter(|m| !m.is_empty() && !["Merge ", "Eval", "CI", "Test", "Changelog", "README", "Docs"].iter().any(|p| m.starts_with(p)))
                 .collect()
         })
         .unwrap_or_default();
@@ -692,6 +696,14 @@ mod tests {
                 let rel = http_get(&format!("https://api.github.com/repos/{REPO}/releases/tags/latest"), &token, "application/vnd.github+json").unwrap();
                 let commit = parse_release(&String::from_utf8_lossy(&rel.1)).unwrap().commit;
                 assert_eq!(check_and_install(&commit, &token, &exe, |_| {}).unwrap(), None);
+                // "What's new" from a real older build: 5 commits back.
+                let older = http_get(&format!("https://api.github.com/repos/{REPO}/commits?sha={commit}&per_page=6"), &token, "application/vnd.github+json").unwrap();
+                let list: serde_json::Value = serde_json::from_str(&String::from_utf8_lossy(&older.1)).unwrap();
+                if let Some(old) = list[5]["sha"].as_str() {
+                    let notes = whats_new(old, &commit, &token).expect("compare API failed");
+                    println!("updater: what's new since {}: {notes:?}", &old[..7]);
+                    assert!(notes.len() <= 5);
+                }
             }
             Ok(None) => panic!("release commit isn't a commit id?"),
             Err(CheckError::NotVisible) => println!("updater: release not visible (private repo without token) — skipped"),
@@ -769,5 +781,25 @@ mod tests {
         let got = std::fs::read_to_string(&marker).unwrap_or_default();
         assert!(got.contains("--minimized"), "relaunch didn't run (got {got:?})");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn configure_rechecks_after_new_token() {
+        let (wake, rx) = channel::<()>();
+        let u = Updater { inner: Arc::new(Mutex::new(Inner { status: Status::NeedsToken, token: String::new(), enabled: true, last_check: None, notes: Vec::new() })), wake };
+        u.configure(true, "github_pat_x");
+        assert!(rx.try_recv().is_ok(), "pasting a token re-checks at once");
+        u.configure(true, "github_pat_x");
+        assert!(rx.try_recv().is_err(), "same token: no new check");
+        set(&u.inner, Status::Failed("GitHub didn't accept the token".into()));
+        u.configure(true, "github_pat_fixed");
+        assert!(rx.try_recv().is_ok(), "a corrected token re-checks too");
+        u.configure(false, "github_pat_fixed");
+        assert_eq!(u.status(), Status::Off);
+        u.configure(true, "github_pat_fixed");
+        assert_eq!(u.status(), Status::Waiting);
+        set(&u.inner, Status::Ready("abc1234".into()));
+        u.configure(false, "");
+        assert_eq!(u.status(), Status::Ready("abc1234".into()), "an installed update stays ready");
     }
 }
