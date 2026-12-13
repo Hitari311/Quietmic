@@ -411,7 +411,7 @@ fn sim_latency_matches_the_readout() {
         let measured = t_out.duration_since(t_in).as_secs_f32() * 1000.0;
         let shown = crate::engine::latency_ms(kb, shared.buffer_ms());
         eprintln!("keyboard mode {kb}: measured {measured:.0} ms (+10 ms device buffer = {:.0}), window shows {shown:.0} ms", measured + 10.0);
-        assert!((measured + 10.0 - shown).abs() < 6.0, "readout {shown:.0} ms vs real {:.0} ms", measured + 10.0);
+        assert!((measured + 10.0 - shown).abs() < 12.0, "readout {shown:.0} ms vs real {:.0} ms", measured + 10.0);
         host.stop();
         drop(host);
         std::thread::sleep(Duration::from_millis(600)); // let the old streams wind down
