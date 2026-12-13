@@ -742,7 +742,14 @@ fn dsp_loop(
     let mut bypass_line: std::collections::VecDeque<f32> = std::iter::repeat(0.0).take(crate::dsp::DF_DELAY).collect();
     let mut bypass = vec![0f32; hop];
     let mut mix = if shared.enabled.load(Ordering::Relaxed) { 1.0f32 } else { 0.0 };
-    let mut kb_was = false;
+    let mut kb_was = shared.keyboard_mode.load(Ordering::Relaxed);
+    // Keyboard mode adds delay (declicker + look-ahead), so switching it moves the audio in
+    // time. Switch inside a short fade instead of letting the jump click: fade out over one
+    // frame in the old mode, switch, stay silent until the jump has passed through the model
+    // and the new mode's delay lines have filled (40–80 ms), fade in.
+    let mut kb_switch_to: Option<bool> = None;
+    let mut sw_hold = 0usize;
+    let mut sw_gain = 1.0f32;
     let mut limiter = Limiter::new();
     let mut mute_gain = 1.0f32;
     let mut load_avg = 0.0f32;
@@ -790,12 +797,11 @@ fn dsp_loop(
             }
             // Keyboard mode = remove clicks before the model + look-ahead voice gate after it.
             // Its delay stays in place even while suppression is off, so toggling never jumps.
-            let kb = shared.keyboard_mode.load(Ordering::Relaxed);
-            if kb != kb_was {
-                guard.reset();
-                pre = PreDeclick::new(MODEL_SR as f32);
-                kb_was = kb;
+            let kb_req = shared.keyboard_mode.load(Ordering::Relaxed);
+            if kb_req != kb_was && kb_switch_to.is_none() && sw_hold == 0 {
+                kb_switch_to = Some(kb_req);
             }
+            let kb = kb_was; // this frame still uses the current mode
             let t0 = Instant::now();
             let model_in: &[f32] = if kb {
                 // Always active: CI showed gating it on detected speech lets word-initial clicks through.
@@ -836,6 +842,29 @@ fn dsp_loop(
                 gate.process(&mut enhanced, lsnr, gate_on, thresh)
             };
             limiter.process(&mut enhanced, ld(&shared.volume));
+            if let Some(new_kb) = kb_switch_to.take() {
+                let n = enhanced.len() as f32;
+                for (i, s) in enhanced.iter_mut().enumerate() {
+                    *s *= sw_gain * (1.0 - i as f32 / n);
+                }
+                guard.reset();
+                pre = PreDeclick::new(MODEL_SR as f32);
+                kb_was = new_kb;
+                // The jump in time reaches the output only after the model's own delay (plus, when
+                // switching on, the declicker and look-ahead filling up): stay silent until then.
+                let extra = if new_kb { crate::dsp::PRE_DELAY + crate::dsp::keyboard_delay(hop) } else { 0 };
+                sw_hold = (crate::dsp::DF_DELAY + extra).div_ceil(hop) + 1;
+                sw_gain = 0.0;
+            } else if sw_hold > 0 {
+                enhanced.iter_mut().for_each(|s| *s = 0.0);
+                sw_hold -= 1;
+            } else if sw_gain < 1.0 {
+                let n = enhanced.len() as f32;
+                for (i, s) in enhanced.iter_mut().enumerate() {
+                    *s *= i as f32 / n;
+                }
+                sw_gain = 1.0;
+            }
             // Mute with a short fade so it doesn't click.
             let mute_target = if shared.muted.load(Ordering::Relaxed) { 0.0 } else { 1.0 };
             if mute_gain != mute_target || mute_target == 0.0 {
@@ -1298,6 +1327,7 @@ mod tests {
                 f if f == rate * 3 / 2 => shared.keyboard_mode.store(false, Ordering::Relaxed),
                 f if f == rate * 2 => shared.muted.store(true, Ordering::Relaxed),
                 f if f == rate * 5 / 2 => shared.muted.store(false, Ordering::Relaxed),
+                f if f == rate * 11 / 4 => shared.keyboard_mode.store(true, Ordering::Relaxed),
                 _ => {}
             }
             for _ in 0..rate / 100 {
