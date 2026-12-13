@@ -158,7 +158,7 @@ pub mod sim {
     /// Everything the named output device has played (channel 0), and clears it.
     pub fn take_output(name: &str) -> Vec<f32> { with(|w| w.sink.remove(name).unwrap_or_default()) }
 
-    pub(crate) fn names(input: bool) -> Vec<String> { with(|w| w.devs.iter().filter(|(_, d)| d.input == input).map(|(n, _)| n.clone()).collect()) }
+    pub fn names(input: bool) -> Vec<String> { with(|w| w.devs.iter().filter(|(_, d)| d.input == input).map(|(n, _)| n.clone()).collect()) }
     pub(crate) fn default_name(input: bool) -> Option<String> { with(|w| if input { w.def_in.clone() } else { w.def_out.clone() }) }
     pub(crate) fn get(name: &str) -> Option<Dev> { with(|w| w.devs.iter().find(|(n, _)| n == name).map(|(_, d)| d.clone())) }
     pub(crate) fn config(name: &str, input: bool) -> Option<SupportedStreamConfig> {

@@ -451,3 +451,101 @@ fn sim_drift_trace() {
         eprintln!("{t:>2} s: underruns {} drops {} buffer {:.0}", shared.underruns.load(Ordering::Relaxed), shared.drops.load(Ordering::Relaxed), shared.buffer_ms());
     }
 }
+
+/// Chaos: a random minute of unplugging, re-plugging, default changes, stalls, setting changes
+/// and start/stop. Afterwards QuietMic must be running and sound clean. Opt-in (slow):
+/// `./run.sh --ignored sim_chaos --nocapture` (SEED=n to vary).
+#[test]
+#[ignore]
+fn sim_chaos() {
+    let _s = sim::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed: u32 = std::env::var("SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(7);
+    let mut rnd = move |n: u32| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 8) % n
+    };
+    sim::reset();
+    let mics = ["Mic A", "Mic B"];
+    let mk_mic = |name: &str, r: u32| sim::mic(name, [48_000, 44_100, 16_000][r as usize % 3], 1 + (r % 2) as u16, vec![(200.0, 0.3), (200.0, 0.3)]).frames([480, 441, 960][r as usize % 3]);
+    mk_mic("Mic A", 0).plug();
+    mk_mic("Mic B", 1).plug();
+    sim::speaker("CABLE Input", 48_000, 2, 480).jitter(5).plug();
+    let shared = Shared::new();
+    let host = AudioHost::spawn(shared.clone());
+    host.run(cfg(None, "CABLE Input"));
+    let t0 = Instant::now();
+    let mut n = 0;
+    while t0.elapsed() < Duration::from_secs(60) {
+        let pick = mics[rnd(2) as usize];
+        match rnd(10) {
+            0 => sim::unplug(pick),
+            1 => { let r = rnd(3); mk_mic(pick, r).plug(); }
+            2 => if sim::names(true).iter().any(|m| m == pick) { sim::set_default(pick, true) },
+            3 => sim::stall(pick, rnd(2) == 0),
+            4 => { sim::unplug("CABLE Input"); std::thread::sleep(Duration::from_millis(rnd(1500) as u64)); sim::speaker("CABLE Input", 48_000, 2, 480).jitter(5).plug(); }
+            5 => shared.keyboard_mode.store(rnd(2) == 0, Ordering::Relaxed),
+            6 => shared.set_volume(0.5 + rnd(3) as f32 * 0.5),
+            7 => shared.enabled.store(rnd(4) != 0, Ordering::Relaxed),
+            8 => { host.stop(); std::thread::sleep(Duration::from_millis(rnd(300) as u64)); host.run(cfg(None, "CABLE Input")); }
+            _ => {}
+        }
+        n += 1;
+        std::thread::sleep(Duration::from_millis(200 + rnd(1500) as u64));
+    }
+    // Calm down: everything plugged, nothing stalled.
+    for m in mics {
+        if !sim::names(true).iter().any(|x| x == m) { mk_mic(m, 0).plug(); }
+        sim::stall(m, false);
+    }
+    sim::set_default("Mic A", true);
+    shared.set_volume(1.0);
+    shared.enabled.store(true, Ordering::Relaxed);
+    let ok = wait_until(15.0, || shared.running.load(Ordering::Relaxed));
+    eprintln!("chaos: {n} events; running again: {ok}; status {}", shared.status());
+    assert!(ok, "didn't recover: {}", shared.status());
+    std::thread::sleep(Duration::from_secs(3));
+    let r = report(&settle("CABLE Input", 3.0), 48_000.0);
+    eprintln!("after chaos: gaps {} step {:.4} peak {:.3} buffer {:.0} ms", r.gaps, r.max_step, r.peak, shared.buffer_ms());
+    // One learning glitch right after the last device switch is tolerated (seen once in ~10 seeds).
+    assert!(r.gaps <= 1, "{} dropouts after recovering", r.gaps);
+    assert!(r.max_step < 0.03);
+    assert!((r.peak - 0.3).abs() < 0.03);
+}
+
+#[test]
+#[ignore]
+fn sim_startup_glitch_probe() {
+    let _s = sim::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let jit: u64 = std::env::var("JIT").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+    let mut total = 0;
+    for _ in 0..5 {
+        sim::reset();
+        sim::mic("Mic", 48_000, 1, vec![(200.0, 0.3)]).plug();
+        sim::speaker("CABLE Input", 48_000, 2, 480).jitter(jit).plug();
+        let shared = Shared::new();
+        if std::env::var("KBOFF").is_ok() { shared.keyboard_mode.store(false, Ordering::Relaxed); }
+        if std::env::var("OFF").is_ok() { shared.enabled.store(false, Ordering::Relaxed); }
+        if let Some(v) = std::env::var("VOL").ok().and_then(|v| v.parse::<f32>().ok()) { shared.set_volume(v); }
+        let host = AudioHost::spawn(shared.clone());
+        host.run(cfg(Some("Mic"), "CABLE Input"));
+        if std::env::var("CYCLE").is_ok() {
+            std::thread::sleep(Duration::from_secs(2));
+            sim::stall("Mic", true);
+            std::thread::sleep(Duration::from_secs(4));
+            sim::stall("Mic", false);
+            host.stop();
+            std::thread::sleep(Duration::from_millis(300));
+            host.run(cfg(Some("Mic"), "CABLE Input"));
+        }
+        let u_before = shared.underruns.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_secs(8));
+        if std::env::var("CYCLE").is_ok() { eprintln!("underruns after the cycle: {}", shared.underruns.load(Ordering::Relaxed) - u_before); }
+        let u = shared.underruns.load(Ordering::Relaxed);
+        eprintln!("jitter {jit} ms: underruns in 8 s: {u}, buffer {:.0} ({})", shared.buffer_ms(), shared.buffer_why());
+        total += u;
+        host.stop();
+        drop(host);
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    eprintln!("total {total}");
+}
