@@ -1108,6 +1108,13 @@ fn host_loop(rx: std::sync::mpsc::Receiver<HostCmd>, shared: Arc<Shared>) {
 mod tests {
     use super::*;
 
+    /// Tests that run the AI model / real-time timing take turns: run in parallel they compete
+    /// for the CI machine's few cores and the timing test sees real (load-induced) glitches.
+    static HEAVY: Mutex<()> = Mutex::new(());
+    fn heavy() -> std::sync::MutexGuard<'static, ()> {
+        HEAVY.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn dsp_loop_end_to_end() {
         e2e(44_100);
@@ -1122,6 +1129,7 @@ mod tests {
     /// Runs the real DSP thread (model included) on 3 s of audio at `rate` while toggling
     /// noise suppression, keyboard mode and mute, and checks the output stream is sane.
     fn e2e(rate: usize) {
+        let _turn = heavy();
         let shared = Shared::new();
         let (mut in_p, in_c) = RingBuffer::<f32>::new(rate);
         let (out_p, mut out_c) = RingBuffer::<f32>::new(48_000);
@@ -1261,6 +1269,7 @@ mod tests {
     /// request; the adaptive buffer must settle and then stay glitch-free.
     #[test]
     fn big_cable_callbacks_do_not_glitch() {
+        let _turn = heavy();
         crate::platform::boost_current_thread(); // 1 ms timer resolution on Windows
         let shared = Shared::new();
         let (mut in_p, in_c) = RingBuffer::<f32>::new(48_000);

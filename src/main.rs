@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod analysis;
 mod dsp;
 mod engine;
 #[cfg(test)]
@@ -155,6 +156,8 @@ struct App {
     _lock: Option<platform::InstanceLock>,
     /// Voice-test playback (dropping it stops playback).
     player: Option<engine::ClipPlayer>,
+    /// Result of analysing the last voice test (None until one is recorded).
+    test_result: Option<Option<analysis::Analysis>>,
     clip_seen: u64,
     clip_warn_until: Option<Instant>,
     #[cfg(windows)]
@@ -182,6 +185,7 @@ impl App {
             first_frame: true,
             _lock: lock,
             player: None,
+            test_result: None,
             clip_seen: 0,
             clip_warn_until: None,
             #[cfg(windows)]
@@ -261,6 +265,7 @@ impl App {
         match a {
             TestAction::Record => {
                 self.player = None;
+                self.test_result = None;
                 self.shared.start_recording(6.0);
                 self.note = None;
             }
@@ -361,6 +366,16 @@ impl eframe::App for App {
             self.clip_warn_until = Some(Instant::now() + Duration::from_secs(6));
         }
         let clip_warn = self.clip_warn_until.map_or(false, |t| Instant::now() < t);
+
+        // Analyse a finished voice test once.
+        if self.test_result.is_none() && self.shared.has_recording() {
+            let (raw, clean) = self.shared.recording();
+            let r = analysis::analyze(&raw, &clean);
+            if let Some(a) = &r {
+                platform::log(&format!("voice test: {a:?}"));
+            }
+            self.test_result = Some(r);
+        }
 
         // Voice-test playback ends by itself at the end of the clip.
         if self.player.as_ref().map_or(false, |p| p.finished()) {
@@ -603,6 +618,22 @@ impl eframe::App for App {
                                 }
                             }
                         });
+                        match &self.test_result {
+                            Some(Some(a)) => {
+                                for (ok, text) in a.verdicts() {
+                                    let (c, mark) = if ok {
+                                        (egui::Color32::from_rgb(70, 180, 100), "✓")
+                                    } else {
+                                        (egui::Color32::from_rgb(230, 170, 60), "⚠")
+                                    };
+                                    ui.colored_label(c, format!("{mark} {text}"));
+                                }
+                            }
+                            Some(None) => {
+                                ui.small("Not enough speech in the recording to judge — talk during the 6 seconds.");
+                            }
+                            None => {}
+                        }
                     }
                 });
 
