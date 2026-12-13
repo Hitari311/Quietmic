@@ -303,7 +303,6 @@ fn scenario(label: &str, speech: &[f32], tag: &str, typing: Option<&[f32]>) {
         ("gate only", k(0.0, 1000.0, 6.0, 10.0)),
         ("keyboard mode, sensitivity 0.5 (old default)", dflt),
         ("keyboard mode (default, sensitivity 0)", Kb { onset: 25.0, ..dflt }),
-        ("keyboard mode, 20 ms look-ahead", Kb { onset: 25.0, la: 2, ..dflt }),
     ];
     for (name, k) in configs {
         let (ref_kb, _, _, false_det) = run(speech, Some(k));
@@ -357,7 +356,6 @@ fn typing_while_silent(t: &[f32], len: usize) {
     for (name, kb) in [
         ("keyboard mode: gate only", k(0.0, 10.0)),
         ("old default (gate opened at -5 dB)", Kb { gate_thr: -5.0, ..k(30.0, 10.0) }),
-        ("keyboard mode, 20 ms look-ahead", Kb { la: 2, ..k(30.0, 25.0) }),
         ("keyboard mode (default)", k(30.0, 10.0)),
         ("keyboard mode: gate + crisp declick", k(30.0, 25.0)),
     ] {

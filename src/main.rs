@@ -501,7 +501,7 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     changed |= ui
                         .checkbox(&mut self.s.keyboard_mode, "⌨ Keyboard & mouse mode")
-                        .on_hover_text("Removes key and mouse clicks before the AI hears them, and clicks can never open your mic on their own. Looks ahead so words aren't cut off (adds about 40 ms delay).")
+                        .on_hover_text("Removes key and mouse clicks before the AI hears them, and clicks can never open your mic on their own. Looks ahead so words aren't cut off (adds about 31 ms delay).")
                         .changed();
                     if (self.s.keyboard_mode || self.s.gate) && self.running() && self.s.enabled {
                         let (c, t) = if self.shared.gate_open() {
@@ -732,7 +732,7 @@ impl eframe::App for App {
                     ui.small(format!(
                         "Added delay ≈ {:.0} ms{}",
                         engine::latency_ms(self.s.keyboard_mode, self.shared.buffer_ms()),
-                        if self.s.keyboard_mode { " (keyboard mode adds ~41 ms)" } else { "" }
+                        if self.s.keyboard_mode { " (keyboard mode adds ~31 ms)" } else { "" }
                     ));
                 }
                 if self.running() && load > 0.8 {

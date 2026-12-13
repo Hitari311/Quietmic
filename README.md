@@ -31,7 +31,7 @@ Real mic ──► QuietMic (DeepFilterNet3 → voice gate → volume/limiter) �
 |---|---|
 | 🎤 Mute | Sends silence to the cable (Ctrl+Shift+M) |
 | Noise suppression ON/OFF | Instant bypass to compare before/after (the model keeps running, so no glitch) |
-| ⌨ Keyboard & mouse mode | On by default. Removes key/mouse clicks *before* the AI hears them and stops clicks from opening your mic. Adds ~40 ms delay |
+| ⌨ Keyboard & mouse mode | On by default. Removes key/mouse clicks *before* the AI hears them and stops clicks from opening your mic. Adds ~31 ms delay |
 | Click removal (dB) | How strongly detected clicks are removed (default 30) |
 | Click detection sensitivity | Default 0 = only crisp clicks (mouse, sharp keys), never touches your voice. Raise to catch softer keys |
 | Strength (dB) | 100 = remove all non-voice (Krisp-like). 20–40 keeps some room ambience |
@@ -117,8 +117,8 @@ Measured in CI on real speech with synthetic key clicks (see `src/eval.rs`):
    reacts to a click in the middle of a word by briefly distorting the voice around it; removing
    the click first cut that error by ~11 dB in the quiet-room test, and click leftovers in pauses
    (above 2 kHz) by a further ~7 dB vs. DeepFilterNet alone.
-3. **Look-ahead voice gate** after the model: it only opens for ≥ 30 ms of sustained speech, so a
-   click alone can never open the mic, and since it looks 30 ms ahead, word onsets are not cut.
+3. **Look-ahead voice gate** after the model: it only opens for ≥ 20 ms of sustained speech, so a
+   click alone can never open the mic, and since it looks 20 ms ahead, word onsets are not cut.
    It opens at 0 dB voice-to-noise and, once open, stays open down to −6 dB (hysteresis), so soft
    syllables aren't chopped. CI result with 10 real human typing recordings: **typing while you're
    silent is completely muted** (0 of 1059 frames audible, vs 17 with DeepFilterNet alone).

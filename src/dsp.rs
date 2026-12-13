@@ -390,8 +390,8 @@ impl PreDeclick {
 
 /// "Keyboard mode": a look-ahead voice gate + click remover.
 ///
-/// * Delays audio by `LOOKAHEAD` frames (30 ms) so decisions can use the future.
-/// * The gate only opens for *sustained* speech (≥ 3 consecutive speech frames). A key or mouse
+/// * Delays audio by `LOOKAHEAD` frames (20 ms) so decisions can use the future.
+/// * The gate only opens for *sustained* speech (≥ 2 consecutive speech frames). A key or mouse
 ///   click is 2–10 ms long, so it can never open the gate on its own; because we look ahead,
 ///   the start of real words is not cut off.
 /// * Clicks found in the raw mic (see `ClickDetector`) have the band above ~2 kHz of the cleaned
@@ -418,12 +418,13 @@ pub struct ClickGuard {
     min_run: usize,
 }
 
-pub const LOOKAHEAD: usize = 3;
+/// CI: 20 ms performs identically to 30 ms (typing blocked, no word onsets cut), 10 ms less delay.
+pub const LOOKAHEAD: usize = 2;
 /// Total delay keyboard mode adds, in samples (look-ahead + linear-phase filter).
 pub fn keyboard_delay(hop: usize) -> usize {
     LOOKAHEAD * hop + FIR_DELAY
 }
-const MIN_RUN: usize = 3;
+const MIN_RUN: usize = 2;
 /// Model delay of DeepFilterNet3 in the real-time runtime, measured in CI.
 pub const DF_DELAY: usize = 1440;
 const PRE: i64 = 240; // duck from 5 ms before the click...
