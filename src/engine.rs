@@ -973,6 +973,48 @@ pub fn latency_ms(keyboard_mode: bool, buffer_ms: f32) -> f32 {
 }
 
 
+/// Mic watchdog decision logic (pure, unit-tested): notices when the mic stops delivering
+/// audio without any error (sleep/resume, USB hiccup, Windows privacy block).
+pub(crate) struct MicWatchdog {
+    seen: Option<(u64, Instant)>,
+    pub strikes: u32,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum WatchdogVerdict {
+    Ok,
+    /// Silent for 3 s: reconnect. `hint` = many strikes in a row (probably blocked by Windows).
+    Stalled { first: bool, hint: bool },
+}
+
+impl MicWatchdog {
+    pub(crate) fn new() -> Self {
+        Self { seen: None, strikes: 0 }
+    }
+
+    /// `active` = an engine is running with the model loaded; `count` = mic callbacks so far.
+    pub(crate) fn tick(&mut self, active: bool, count: u64, now: Instant) -> WatchdogVerdict {
+        if !active {
+            self.seen = None;
+            return WatchdogVerdict::Ok;
+        }
+        match self.seen {
+            Some((c, _)) if c != count => {
+                self.strikes = 0; // audio is flowing
+                self.seen = Some((count, now));
+            }
+            None => self.seen = Some((count, now)),
+            Some((_, since)) if now.duration_since(since) >= Duration::from_secs(3) => {
+                self.strikes += 1;
+                self.seen = None;
+                return WatchdogVerdict::Stalled { first: self.strikes == 1, hint: self.strikes >= 3 };
+            }
+            _ => {}
+        }
+        WatchdogVerdict::Ok
+    }
+}
+
 /// What the audio host should run.
 #[derive(Clone, PartialEq)]
 pub struct RunConfig {
@@ -1016,9 +1058,7 @@ fn host_loop(rx: std::sync::mpsc::Receiver<HostCmd>, shared: Arc<Shared>) {
     let mut cfg: Option<RunConfig> = None;
     let mut retry_at: Option<Instant> = None;
     let mut tick: u32 = 0;
-    // Mic watchdog: (last seen callback count, when it last changed).
-    let mut mic_seen = (u64::MAX, Instant::now());
-    let mut mic_strikes = 0u32;
+    let mut watchdog = MicWatchdog::new();
     let mut logged_glitches = 0u64;
     // Option instead of `now - 10 min`: that subtraction can panic right after Windows boots.
     let mut last_glitch_log: Option<Instant> = None;
@@ -1084,34 +1124,25 @@ fn host_loop(rx: std::sync::mpsc::Receiver<HostCmd>, shared: Arc<Shared>) {
                 try_start(&c, &mut engine, &mut retry_at);
             }
             // Watchdog: the mic silently stopped (no callbacks for 3 s) → reconnect.
-            let mc = shared.mic_callbacks.load(Ordering::Relaxed);
             let mut dead = dead;
-            if engine.is_some() && shared.model_ready.load(Ordering::Relaxed) {
-                if mc != mic_seen.0 {
-                    if mic_seen.0 != u64::MAX {
-                        mic_strikes = 0; // audio is flowing
-                    }
-                    mic_seen = (mc, Instant::now());
-                } else if mic_seen.1.elapsed() >= Duration::from_secs(3) {
-                    mic_strikes += 1;
-                    if mic_strikes == 1 {
-                        crate::platform::log("mic delivered no audio for 3 s (sleep/resume or USB hiccup?): reconnecting");
-                    }
-                    if mic_strikes >= 3 {
-                        if mic_strikes == 3 {
-                            crate::platform::log("mic still silent after 3 reconnects: Windows may be blocking microphone access");
-                        }
-                        shared.set_status(
-                            "Microphone sends no audio. Check Windows Settings → Privacy & security → Microphone (allow desktop apps), or pick another mic",
-                        );
-                    } else {
-                        shared.set_status("Microphone stopped responding");
-                    }
-                    mic_seen = (u64::MAX, Instant::now());
-                    dead = true;
+            let active = engine.is_some() && shared.model_ready.load(Ordering::Relaxed);
+            if let WatchdogVerdict::Stalled { first, hint } =
+                watchdog.tick(active, shared.mic_callbacks.load(Ordering::Relaxed), Instant::now())
+            {
+                if first {
+                    crate::platform::log("mic delivered no audio for 3 s (sleep/resume or USB hiccup?): reconnecting");
                 }
-            } else {
-                mic_seen = (u64::MAX, Instant::now());
+                if hint {
+                    if watchdog.strikes == 3 {
+                        crate::platform::log("mic still silent after 3 reconnects: Windows may be blocking microphone access");
+                    }
+                    shared.set_status(
+                        "Microphone sends no audio. Check Windows Settings → Privacy & security → Microphone (allow desktop apps), or pick another mic",
+                    );
+                } else {
+                    shared.set_status("Microphone stopped responding");
+                }
+                dead = true;
             }
             if dead {
                 let st = shared.status();
@@ -1312,6 +1343,34 @@ mod tests {
         st.fill(&mut c, &mut out, 48_000, false, &shared);
         assert_eq!(shared.underruns.load(Ordering::Relaxed), 0);
         assert_eq!(shared.out_cb_max.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn watchdog_logic() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut w = MicWatchdog::new();
+        // flowing audio never trips it
+        for i in 0..100u64 {
+            assert_eq!(w.tick(true, i, at(i * 100)), WatchdogVerdict::Ok);
+        }
+        // inactive (model loading / stopped) never trips it, even with no callbacks
+        for i in 0..100u64 {
+            assert_eq!(w.tick(false, 0, at(20_000 + i * 100)), WatchdogVerdict::Ok);
+        }
+        // stall: count stops changing → Stalled after 3 s, first strike
+        assert_eq!(w.tick(true, 500, at(40_000)), WatchdogVerdict::Ok);
+        assert_eq!(w.tick(true, 500, at(42_900)), WatchdogVerdict::Ok);
+        assert_eq!(w.tick(true, 500, at(43_000)), WatchdogVerdict::Stalled { first: true, hint: false });
+        // still silent after reconnects → 2nd, then 3rd strike with the privacy hint
+        assert_eq!(w.tick(true, 500, at(45_000)), WatchdogVerdict::Ok); // re-arms
+        assert_eq!(w.tick(true, 500, at(48_000)), WatchdogVerdict::Stalled { first: false, hint: false });
+        w.tick(true, 500, at(50_000));
+        assert_eq!(w.tick(true, 500, at(53_000)), WatchdogVerdict::Stalled { first: false, hint: true });
+        // audio comes back → strikes reset
+        w.tick(true, 500, at(55_000));
+        w.tick(true, 600, at(55_100));
+        assert_eq!(w.strikes, 0);
     }
 
     /// The background host must never crash, report failures, keep retrying, and stop cleanly —
