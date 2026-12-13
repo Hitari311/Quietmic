@@ -72,6 +72,12 @@ pub fn model_params(atten_db: f32) -> RuntimeParams {
     rp
 }
 
+/// Microseconds since the first call (a monotonic clock shared by all threads).
+fn clock_us() -> u64 {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
 fn st(a: &AtomicU32, v: f32) {
     a.store(v.to_bits(), Ordering::Relaxed)
 }
@@ -129,6 +135,10 @@ pub struct Shared {
     /// Longest time between two cable callbacks (µs). A busy Windows audio engine sometimes calls
     /// late and then catches up; the buffer covers that lateness before it causes a glitch.
     out_gap_max: AtomicU32,
+    /// When the cable last took audio (µs on `clock_us`), so the DSP thread can tell how much of
+    /// the queue the device has "used up" since — the queue is drained in chunks, and steering
+    /// on the raw sawtooth made the drift correction wobble.
+    out_last_cb_us: AtomicU64,
     /// Counts mic callbacks (the host's watchdog notices if the mic silently stops, e.g.
     /// after sleep/resume or a USB hiccup).
     pub mic_callbacks: AtomicU64,
@@ -181,6 +191,7 @@ impl Shared {
             out_cb_max: AtomicU32::new(0),
             in_cb_max: AtomicU32::new(0),
             out_gap_max: AtomicU32::new(0),
+            out_last_cb_us: AtomicU64::new(0),
             mic_callbacks: AtomicU64::new(0),
             reprime: AtomicBool::new(false),
             clipped_frames: AtomicU64::new(0),
@@ -644,6 +655,7 @@ impl OutputState {
                 shared.out_gap_max.fetch_max(us, Ordering::Relaxed);
             }
             self.last_cb = Some(now);
+            shared.out_last_cb_us.store(clock_us(), Ordering::Relaxed);
             if shared.reprime.swap(false, Ordering::Relaxed) && self.primed {
                 stop_now = true;
             }
@@ -1083,7 +1095,13 @@ fn dsp_loop(
         let now = Instant::now();
         let dt = now.duration_since(last_drift).as_secs_f64();
         last_drift = now;
-        rs_out.set_scale(drift_out.update_dt(out_cap - out_prod.slots(), dt));
+        // The queue as if the device drained it smoothly: minus what it has played since its last
+        // callback (capped: if callbacks stop, don't extrapolate).
+        let since = clock_us().saturating_sub(shared.out_last_cb_us.load(Ordering::Relaxed)) as f64 / 1e6;
+        let played = (since.min(cb_ms * 2.0 / 1000.0) * out_rate as f64) as usize;
+        // (+ half a callback, so the average level — and the delay — stay where they were.)
+        let queued = (out_cap - out_prod.slots() + cb_samples as usize / 2).saturating_sub(played);
+        rs_out.set_scale(drift_out.update_dt(queued, dt));
         if let Some(p) = mon_prod.as_mut() {
             push_all(p, &mon_buf);
             mon_buf.clear();
@@ -1207,10 +1225,10 @@ pub fn latency_ms(keyboard_mode: bool, buffer_ms: f32) -> f32 {
     } else {
         0.0
     };
-    // + 10 ms the mic driver holds each chunk, + 10 ms to collect a full model frame, + ~10 ms
-    // in the cable's own output buffer. (Offline simulation measured the data path within 2 ms
+    // + the mic driver's chunk and collecting a full model frame (~15 ms together), + ~10 ms in
+    // the cable's own output buffer. (Offline simulation measured the data path within a few ms
     // of this, with and without keyboard mode.)
-    model + kb + buffer_ms + 30.0
+    model + kb + buffer_ms + 25.0
 }
 
 

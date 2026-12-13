@@ -24,7 +24,7 @@
 - Reconnects faster after a device hiccup (retries after 0.5 s, 1 s, 2 s, then every 3 s;
   a re-plugged cable is back within ~0.5 s).
 - The "Added delay" readout now matches the measured delay (it left out ~20 ms of mic capture
-  and frame collection): ~121 ms with keyboard mode, ~90 ms without, at a 30 ms buffer.
+  and frame collection): ~115 ms with keyboard mode, ~85 ms without, at a 30 ms buffer.
 - "Copy diagnostics" explains the cable buffer size (cable callback size and lateness, mic
   chunk size, glitch margin).
 - Clock drift compensation handles badly clocked devices (up to ±3 %; was ±0.8 %): a cable
@@ -32,6 +32,9 @@
   correction no longer overshoots (it stops integrating while the level is already returning),
   it works in real time steps (correct for Bluetooth mics' irregular updates), and it forgets
   the learned mismatch after an emergency trim.
+- Drift control steers on a smoothed queue level (as if the cable drained it continuously, not in
+  10 ms chunks). Steering on the raw sawtooth made the correction wobble by up to ~0.7 % (a slow,
+  faint pitch waver); now < 0.2 % in the model, and in the simulator.
 - While reconnecting after an unplug / stalled mic, the window says "Reconnecting…" instead
   of "Stopped".
 - New test: every setting changed while talking (volume, strength, click settings, keyboard

@@ -198,6 +198,55 @@ impl DriftControl {
 mod tests {
     use super::*;
 
+    /// Deterministic model of the cable queue, as the engine sees it: we add 480 samples every
+    /// 10 ms (scaled), the device takes 480 per callback at its own (drifting) clock, and the
+    /// level is read as if the device drained it smoothly (minus what it played since its last
+    /// callback, plus half a callback).
+    fn queue_model(drift: f64, secs: f64) -> (f64, f64, f64, f64) {
+        let rate = 48_000.0;
+        let mut dc = DriftControl::new(30.0, 48_000);
+        let (mut q, mut scale) = (1440.0f64, 1.0f64);
+        let (mut minq, mut maxq, mut smin, mut smax) = (f64::MAX, 0f64, f64::MAX, 0f64);
+        let cb_period = 480.0 / (rate * (1.0 + drift));
+        let (mut next_cb, mut last_cb, mut k) = (cb_period, 0.0f64, 1u64);
+        while (k as f64) * 0.01 < secs {
+            let t_dsp = k as f64 * 0.01;
+            if next_cb <= t_dsp {
+                q -= 480.0;
+                last_cb = next_cb;
+                next_cb += cb_period;
+                if next_cb > 3.0 {
+                    minq = minq.min(q);
+                }
+                continue;
+            }
+            q += 480.0 / scale;
+            maxq = maxq.max(q);
+            let level = q + 240.0 - (t_dsp - last_cb).min(0.02) * rate;
+            scale = dc.update_dt(level.max(0.0) as usize, 0.01);
+            if t_dsp > secs - 10.0 {
+                smin = smin.min(scale);
+                smax = smax.max(scale);
+            }
+            k += 1;
+        }
+        (minq / 48.0, maxq / 48.0, smin, smax)
+    }
+
+    #[test]
+    fn drift_control_handles_badly_clocked_devices_without_swinging() {
+        for drift in [0.015, -0.015, 0.005, -0.005, 0.0003] {
+            let (minq, maxq, smin, smax) = queue_model(drift, 30.0);
+            assert!(minq > 5.0, "drift {drift}: queue fell to {minq:.1} ms");
+            assert!(maxq < 70.0, "drift {drift}: queue rose to {maxq:.1} ms");
+            // settled: the correction holds steady (no audible pitch wobble)
+            assert!(smax - smin < 0.002, "drift {drift}: ratio wobbles {smin:.4}..{smax:.4}");
+            let need = 1.0 / (1.0 + drift);
+            let mid = (smin + smax) / 2.0;
+            assert!(((1.0 / mid) - (1.0 + drift)).abs() < 0.004 || (mid - need).abs() < 0.004, "drift {drift}: settled at {mid:.4}");
+        }
+    }
+
     #[test]
     fn ratio_is_right() {
         let mut r = Resampler::new(44_100, 48_000);
