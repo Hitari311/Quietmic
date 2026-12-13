@@ -667,6 +667,10 @@ fn dsp_loop(
     let mut seen_underruns = shared.underruns.load(Ordering::Relaxed);
     let mut calm_since = Instant::now();
     let mut last_target = TARGET_QUEUE_MS;
+    // Callback size = the largest request of the last ~30 s (6 windows of 5 s), so one odd
+    // oversized request doesn't keep the delay high forever.
+    let mut cb_windows: std::collections::VecDeque<u32> = std::collections::VecDeque::with_capacity(7);
+    let mut cb_window_start = Instant::now();
     // Ring capacities as created in Engine::start (1 s each).
     let out_cap = out_rate as usize;
     let mon_cap = mon_rate as usize;
@@ -810,7 +814,15 @@ fn dsp_loop(
         pending.drain(..start);
 
         // --- adaptive buffer target
-        let cb_ms = shared.out_cb_max.load(Ordering::Relaxed) as f64 * 1000.0 / out_rate as f64;
+        if cb_window_start.elapsed() >= Duration::from_secs(5) {
+            cb_windows.push_back(shared.out_cb_max.swap(0, Ordering::Relaxed));
+            if cb_windows.len() > 6 {
+                cb_windows.pop_front();
+            }
+            cb_window_start = Instant::now();
+        }
+        let cb_samples = cb_windows.iter().copied().chain([shared.out_cb_max.load(Ordering::Relaxed)]).max().unwrap_or(0);
+        let cb_ms = cb_samples as f64 * 1000.0 / out_rate as f64;
         let u = shared.underruns.load(Ordering::Relaxed);
         if u > seen_underruns {
             seen_underruns = u;
@@ -1157,6 +1169,72 @@ mod tests {
         let muted_peak = out[m0..m1].iter().fold(0f32, |m, s| m.max(s.abs()));
         assert!(muted_peak < 1e-3, "mute leaked {muted_peak}");
     }
+    fn queue(n: usize) -> (Producer<f32>, Consumer<f32>) {
+        let (mut p, c) = RingBuffer::<f32>::new(48_000);
+        for i in 0..n {
+            p.push(i as f32 * 1e-4).unwrap();
+        }
+        (p, c)
+    }
+
+    #[test]
+    fn output_waits_for_prebuffer_then_plays() {
+        let shared = Shared::new(); // buffer target 30 ms → prebuffer ~22 ms
+        let mut st = OutputState::default();
+        let (_p, mut c) = queue(480); // only 10 ms queued
+        let mut out = vec![1f32; 480];
+        st.fill(&mut c, &mut out, 48_000, true, &shared);
+        assert!(out.iter().all(|&v| v == 0.0), "must output silence until primed");
+        assert_eq!(c.slots(), 480, "must not consume while priming");
+        assert_eq!(shared.underruns.load(Ordering::Relaxed), 0, "priming is not a glitch");
+        let (_p, mut c) = queue(2_000);
+        st.fill(&mut c, &mut out, 48_000, true, &shared);
+        assert_eq!(out[1], 1e-4, "plays in order once primed");
+        assert_eq!(shared.out_cb_max.load(Ordering::Relaxed), 480, "records callback size");
+    }
+
+    #[test]
+    fn running_dry_counts_one_glitch_and_reprimes() {
+        let shared = Shared::new();
+        let mut st = OutputState::default();
+        let (mut p, mut c) = queue(1_500);
+        let mut out = vec![0f32; 1_000];
+        st.fill(&mut c, &mut out, 48_000, true, &shared); // primed, plays 1000
+        st.fill(&mut c, &mut out, 48_000, true, &shared); // 500 left → runs dry once
+        assert_eq!(shared.underruns.load(Ordering::Relaxed), 1);
+        assert!(out[600..].iter().all(|&v| v == 0.0));
+        // a little more arrives — still below prebuffer → silence, no extra glitch count
+        for _ in 0..100 {
+            p.push(0.5).unwrap();
+        }
+        st.fill(&mut c, &mut out, 48_000, true, &shared);
+        assert_eq!(shared.underruns.load(Ordering::Relaxed), 1);
+        assert!(out.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn huge_backlog_is_trimmed_as_an_emergency() {
+        let shared = Shared::new();
+        let mut st = OutputState::default();
+        let (_p, mut c) = queue(30_000); // 625 ms queued, far above 4× target
+        let mut out = vec![0f32; 480];
+        st.fill(&mut c, &mut out, 48_000, true, &shared);
+        assert_eq!(shared.drops.load(Ordering::Relaxed), 1);
+        assert!(c.slots() < 10_000, "backlog should be cut back, {} left", c.slots());
+    }
+
+    #[test]
+    fn monitor_output_never_counts_glitches() {
+        let shared = Shared::new();
+        let mut st = OutputState::default();
+        let (_p, mut c) = queue(1_100);
+        let mut out = vec![0f32; 1_000];
+        st.fill(&mut c, &mut out, 48_000, false, &shared);
+        st.fill(&mut c, &mut out, 48_000, false, &shared);
+        assert_eq!(shared.underruns.load(Ordering::Relaxed), 0);
+        assert_eq!(shared.out_cb_max.load(Ordering::Relaxed), 0);
+    }
+
     /// Real-time simulation of the "robotic voice on Telegram" case: a virtual cable that asks for
     /// audio in big 2048-sample (43 ms) chunks. With a fixed 30 ms buffer that starves on every
     /// request; the adaptive buffer must settle and then stay glitch-free.
