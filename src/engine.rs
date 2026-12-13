@@ -30,6 +30,37 @@ const TARGET_QUEUE_MS: f64 = 30.0;
 /// normal room (a little PC/fan noise) that made the voice ~5 dB quieter and flutter by ~5 dB
 /// frame to frame — "my voice sounds far away". Running both stages up to the same threshold
 /// fixes it (CI: voice level −5.0 → −0.1 dB, flutter 4.5 → 0.2 dB) with the same noise removal.
+/// `quietmic.exe --self-test`: load the model and clean one second of a noisy tone, exactly as
+/// the shipped exe would. CI runs it on the release build before publishing an update, so a
+/// build that can't start the engine never reaches the auto-updater.
+pub fn self_test() -> Result<String> {
+    let t0 = Instant::now();
+    let mut df = DfTract::new(DfParams::default(), &model_params(100.0)).context("loading DeepFilterNet3 model")?;
+    let hop = df.hop_size;
+    let mut seed = 1u32;
+    let mut energy_in = 0f64;
+    let mut energy_out = 0f64;
+    for f in 0..(MODEL_SR as usize / hop) {
+        let frame: Vec<f32> = (0..hop)
+            .map(|i| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let n = (seed >> 9) as f32 / (1u32 << 23) as f32 - 0.5;
+                let t = (f * hop + i) as f32 / MODEL_SR as f32;
+                0.2 * (2.0 * std::f32::consts::PI * 220.0 * t).sin() + 0.05 * n
+            })
+            .collect();
+        let mut out = vec![0f32; hop];
+        let input = ndarray::ArrayView2::from_shape((1, hop), &frame[..])?;
+        let output = ndarray::ArrayViewMut2::from_shape((1, hop), &mut out[..])?;
+        df.process(input, output)?;
+        anyhow::ensure!(out.iter().all(|x| x.is_finite()), "model produced NaN/inf");
+        energy_in += frame.iter().map(|&x| (x * x) as f64).sum::<f64>();
+        energy_out += out.iter().map(|&x| (x * x) as f64).sum::<f64>();
+    }
+    anyhow::ensure!(energy_out > energy_in * 1e-4, "model output is silent");
+    Ok(format!("self-test ok: model loaded and ran 1 s of audio in {:.0} ms", t0.elapsed().as_secs_f64() * 1000.0))
+}
+
 pub fn model_params(atten_db: f32) -> RuntimeParams {
     let mut rp = RuntimeParams::default_with_ch(1).with_atten_lim(atten_db);
     // Frames the model rates below −5 dB local SNR are treated as pure noise. CI: up to 6 dB more
@@ -1373,6 +1404,13 @@ mod tests {
         st.fill(&mut c, &mut out, 48_000, false, &shared);
         assert_eq!(shared.underruns.load(Ordering::Relaxed), 0);
         assert_eq!(shared.out_cb_max.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn self_test_passes() {
+        let _g = heavy();
+        let m = self_test().unwrap();
+        assert!(m.starts_with("self-test ok"), "{m}");
     }
 
     #[test]

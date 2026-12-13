@@ -891,6 +891,19 @@ impl eframe::App for App {
 
 fn main() -> eframe::Result<()> {
     platform::install_panic_log();
+    if std::env::args().any(|a| a == "--self-test") {
+        let r = engine::self_test();
+        let msg = match &r {
+            Ok(m) => m.clone(),
+            Err(e) => format!("self-test FAILED: {e:#}"),
+        };
+        platform::log(&format!("{} {msg}", build_id()));
+        // The exe has no console; CI reads the exit code and this file.
+        if let Some(p) = std::env::args().skip_while(|a| a != "--self-test").nth(1) {
+            let _ = std::fs::write(p, &msg);
+        }
+        std::process::exit(if r.is_ok() { 0 } else { 3 });
+    }
     let lock = match platform::single_instance() {
         Some(l) => l,
         // Another QuietMic is running (maybe hidden in the tray). Same build → it shows its

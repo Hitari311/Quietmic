@@ -71,6 +71,13 @@ jobs:
           if-no-files-found: ignore
       - name: Build
         run: cargo build --release
+      # The exact exe that gets published (and auto-installed) must start its engine.
+      - name: Self-test the release exe
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath target/release/quietmic.exe -ArgumentList '--self-test', "$env:RUNNER_TEMP\selftest.txt" -Wait -PassThru
+          Get-Content "$env:RUNNER_TEMP\selftest.txt"
+          if ($p.ExitCode -ne 0) { throw "self-test failed with exit code $($p.ExitCode)" }
       - uses: actions/upload-artifact@v4
         with:
           name: QuietMic-windows

@@ -100,7 +100,7 @@ impl Updater {
         std::thread::Builder::new()
             .name("quietmic-updater".into())
             .spawn(move || {
-                cleanup_leftovers();
+                std::thread::spawn(cleanup_leftovers);
                 let Some(mine) = my_commit() else { return };
                 let started = Instant::now();
                 let mut forced = false;
@@ -257,6 +257,11 @@ fn cleanup_leftovers() {
     let Ok(exe) = std::env::current_exe() else { return };
     if exe.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(OLD_NAME)) {
         return; // we ARE the old copy
+    }
+    // Keep the previous version for a couple of minutes: if the new one doesn't start properly,
+    // renaming quietmic.old.exe back is a manual way out.
+    if exe.with_file_name(OLD_NAME).exists() {
+        std::thread::sleep(Duration::from_secs(120));
     }
     for _ in 0..30 {
         let old = exe.with_file_name(OLD_NAME);
