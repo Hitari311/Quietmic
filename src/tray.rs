@@ -59,6 +59,7 @@ impl Tray {
             } else if e.id == mute_id {
                 let m = !shared.muted.load(Ordering::Relaxed);
                 shared.muted.store(m, Ordering::Relaxed);
+                crate::engine::play_mute_cue(m);
                 ctx.request_repaint();
             } else if e.id == quit_id {
                 std::process::exit(0);

@@ -25,7 +25,7 @@
 - Follows Windows default-device changes; reconnects after unplugging, sleep/resume (watchdog);
   hint when Windows blocks microphone access; refuses the virtual cable as the mic.
 - Second launch shows the running window; a different build (an update) takes over instead.
-- Tray: left-click shows the window. Hotkeys moved to Ctrl+Alt (Ctrl+Shift+M is Discord's mute).
+- Tray: left-click shows the window. Mute via hotkey/tray plays a short cue in your headphones. Hotkeys moved to Ctrl+Alt (Ctrl+Shift+M is Discord's mute).
 - Window size/position remembered; app icon; start-with-Windows follows the exe if moved.
 - All device sample formats supported; settings saved atomically and migrated across versions.
 

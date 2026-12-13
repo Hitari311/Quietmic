@@ -939,6 +939,36 @@ where
     Ok(stream)
 }
 
+/// Short two-tone cue for mute (falling) / unmute (rising), like Discord's, played on the
+/// default speakers/headphones from a short-lived thread (works while the window is hidden).
+pub fn play_mute_cue(muted: bool) {
+    std::thread::spawn(move || {
+        let (f1, f2) = if muted { (660.0f32, 440.0) } else { (440.0, 660.0) };
+        let mut clip = Vec::with_capacity(9_600);
+        for (k, f) in [f1, f2].into_iter().enumerate() {
+            for i in 0..3_840 {
+                // 80 ms tone with 5 ms fades
+                let fade = (i.min(3_839 - i) as f32 / 240.0).min(1.0);
+                clip.push(0.18 * fade * (2.0 * std::f32::consts::PI * f * i as f32 / 48_000.0).sin());
+            }
+            if k == 0 {
+                clip.extend(std::iter::repeat(0.0).take(960));
+            }
+        }
+        // Never into the virtual cable: if the Windows default output is the cable, stay silent.
+        if default_output_name().map_or(true, |n| is_virtual_cable(&n)) {
+            return;
+        }
+        if let Ok(p) = play_clip(None, &clip) {
+            let t0 = Instant::now();
+            while !p.finished() && t0.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            std::thread::sleep(Duration::from_millis(80)); // let the device buffer drain
+        }
+    });
+}
+
 /// Writes a mono 16-bit PCM WAV (no extra crates).
 pub fn write_wav16(path: &std::path::Path, samples: &[f32], rate: u32) -> std::io::Result<()> {
     let mut b: Vec<u8> = Vec::with_capacity(44 + samples.len() * 2);

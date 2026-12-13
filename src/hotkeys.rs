@@ -36,6 +36,7 @@ pub fn setup(shared: Arc<Shared>, ctx: egui::Context) -> Option<Hotkeys> {
         if e.id == mute_id {
             let m = !shared.muted.load(Ordering::Relaxed);
             shared.muted.store(m, Ordering::Relaxed);
+            crate::engine::play_mute_cue(m);
         } else if e.id == toggle_id {
             let on = !shared.enabled.load(Ordering::Relaxed);
             shared.enabled.store(on, Ordering::Relaxed);
