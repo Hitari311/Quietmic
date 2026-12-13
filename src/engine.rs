@@ -842,6 +842,8 @@ fn dsp_loop(
     // back after a quiet minute (like a call app's jitter buffer).
     let mut extra_ms = 0.0f64;
     let mut seen_underruns = shared.underruns.load(Ordering::Relaxed);
+    let mut last_glitch_note: Option<Instant> = None;
+    let loop_start = Instant::now();
     let mut seen_drops = shared.drops.load(Ordering::Relaxed);
     let mut last_drift = Instant::now();
     let mut calm_since = Instant::now();
@@ -1069,6 +1071,17 @@ fn dsp_loop(
         let u = shared.underruns.load(Ordering::Relaxed);
         if u > seen_underruns {
             seen_underruns = u;
+            // Context for the log (rate-limited): when in the session, how big the buffer was,
+            // and what the cable/mic were doing — so a report says *why* it glitched.
+            if last_glitch_note.map_or(true, |t: Instant| t.elapsed() >= Duration::from_secs(10)) {
+                last_glitch_note = Some(Instant::now());
+                crate::platform::log(&format!(
+                    "glitch {:.1} s after start: buffer target {last_target:.0} ms, queued {:.0} ms; cable {cb_ms:.0} ms/call (up to {late_ms:.0} ms late), mic {in_ms:.0} ms/chunk; DSP load {:.0}%",
+                    loop_start.elapsed().as_secs_f32(),
+                    (out_cap - out_prod.slots()) as f64 * 1000.0 / out_rate as f64,
+                    load_avg * 100.0
+                ));
+            }
             extra_ms = (extra_ms + 15.0).min(150.0);
             calm_since = Instant::now();
         } else if extra_ms > 0.0 && calm_since.elapsed() >= Duration::from_secs(60) {
