@@ -557,7 +557,15 @@ fn run_df_cfg(input: &[f32], thr: Option<(f32, f32, f32)>, post_filter: Option<f
 #[test]
 #[ignore]
 fn eval_voice_level_sweep() {
-    let Ok(list) = std::env::var("QUIETMIC_EVAL_CLEAN") else { return };
+    for (var, who) in [("QUIETMIC_EVAL_CLEAN", "male voices"), ("QUIETMIC_EVAL_CLEAN_F", "FEMALE voice")] {
+        if let Ok(list) = std::env::var(var) {
+            println!("\n##### {who} #####");
+            sweep(&list);
+        }
+    }
+}
+
+fn sweep(list: &str) {
     let mut clean = Vec::new();
     for f in list.split(';').filter(|f| !f.is_empty()) {
         if let Ok(x) = std::panic::catch_unwind(|| load_wav(f)) {

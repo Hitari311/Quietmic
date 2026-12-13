@@ -51,6 +51,15 @@ jobs:
           done
           echo "clean speech files: $C"
           if [ -n "$C" ]; then export QUIETMIC_EVAL_CLEAN="$C"; fi
+          # Female voice (VoiceBank speaker p257) — the same checks must hold for higher voices
+          F=""
+          for n in 002 012 022 032; do
+            u="https://huggingface.co/datasets/mrfakename/noisy-speech-files/resolve/main/clean_testset_wav/p257_$n.wav"
+            f="clean/p257_$n.wav"
+            if curl -sfL --max-time 60 -o "$f" "$u" && [ "$(head -c 4 "$f")" = "RIFF" ]; then F="$F$(cygpath -w "$PWD/$f");"; fi
+          done
+          echo "female speech files: $F"
+          if [ -n "$F" ]; then export QUIETMIC_EVAL_CLEAN_F="$F"; fi
           QUIETMIC_EVAL_WAV="$PWD/noisy.wav" cargo test --release eval -- --ignored --nocapture
       - name: Upload evaluation audio (listen to before/after)
         if: always()
