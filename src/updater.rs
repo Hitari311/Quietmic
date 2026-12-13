@@ -423,7 +423,8 @@ pub fn parse_compare(json: &str) -> Vec<String> {
                 .rev()
                 .filter_map(|c| c["commit"]["message"].as_str())
                 .map(|m| m.lines().next().unwrap_or("").trim().to_string())
-                .filter(|m| !m.is_empty() && !m.starts_with("Merge "))
+                // Leave out merges and test/CI-only changes; users care about the app.
+                .filter(|m| !m.is_empty() && !["Merge ", "Eval", "CI", "Test"].iter().any(|p| m.starts_with(p)))
                 .collect()
         })
         .unwrap_or_default();
@@ -543,7 +544,7 @@ mod tests {
 
     #[test]
     fn compare_notes() {
-        let j = r#"{"commits":[{"commit":{"message":"First change\n\nbody"}},{"commit":{"message":"Merge branch x"}},{"commit":{"message":"Second change"}}]}"#;
+        let j = r#"{"commits":[{"commit":{"message":"First change\n\nbody"}},{"commit":{"message":"Merge branch x"}},{"commit":{"message":"Eval: more voices"}},{"commit":{"message":"Second change"}}]}"#;
         assert_eq!(parse_compare(j), vec!["Second change".to_string(), "First change".to_string()]);
         let many = format!(r#"{{"commits":[{}]}}"#, (0..25).map(|i| format!(r#"{{"commit":{{"message":"c{i}"}}}}"#)).collect::<Vec<_>>().join(","));
         let n = parse_compare(&many);
