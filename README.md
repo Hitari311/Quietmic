@@ -39,7 +39,7 @@ Real mic ──► QuietMic (DeepFilterNet3 → voice gate → volume/limiter) �
 | Full silence between words | (when keyboard mode is off) hard-mutes when the model hears no speech |
 | Voice sensitivity | Lower opens for quieter voices; raise if noise still slips through |
 | Hear myself | Plays the cleaned voice to your headphones for testing |
-| 🎙 Test your voice | Record 6 s, play original vs. cleaned in your headphones, save both as WAVs |
+| 🎙 Test your voice | Record 6 s, play original vs. cleaned in your headphones, save both as WAVs. The app then checks the recording itself: voice level kept, steady level (no flutter), no dropouts, mic not clipping — each ✓ or ⚠ with a hint |
 | Startup & reset | Auto-turn-on, open with Windows (in the tray), close-to-tray, reset to recommended settings |
 
 **Hotkeys (work in any app):** **Ctrl+Shift+M** mutes/unmutes your cleaned mic everywhere at once
@@ -69,6 +69,16 @@ Launching QuietMic while it's already running (e.g. hidden in the tray) brings t
 3. Still metallic? Lower **strength** to 50–60 dB.
 
 4. Open the log folder: lines like `audio glitches: …` show when the audio broke up.
+
+**Adaptive cable buffer** (the fix for robotic voices on Telegram): VB-Cable can ask for audio
+in big chunks (40 ms+ at a time). A fixed 30 ms buffer ran dry on every request, causing constant
+tiny dropouts. The buffer now sizes itself to the largest request of the last 30 s (×1.5 + 10 ms),
+grows by 15 ms after any glitch, and shrinks back 5 ms per calm minute. The status line shows the
+current size. A real-time CI test simulating 43 ms requests runs glitch-free (buffer settles at
+~74 ms).
+
+**Watchdog:** if the mic silently stops delivering audio (sleep/resume, USB hiccup) QuietMic
+reconnects after 3 s; if it stays silent it points you to Windows' microphone privacy setting.
 
 Since this version, QuietMic never cuts or inserts audio to stay in sync with the cable; it
 nudges the playback rate by at most 0.3 % instead (clock drift compensation), and the voice gate
