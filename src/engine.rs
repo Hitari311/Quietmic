@@ -585,16 +585,23 @@ where
 #[derive(Default)]
 pub(crate) struct OutputState {
     primed: bool,
+    /// Samples left in the fade-in after (re)starting.
+    fade_in: usize,
 }
 
 impl OutputState {
     /// Fills `out` (mono) from the queue. Counts underruns/drops on the main output.
+    ///
+    /// Starting, pausing to refill (re-prime) and running dry all happen inside 2 ms fades: a
+    /// hard cut from voice to silence is what makes a glitch sound like a crackle.
     pub(crate) fn fill(&mut self, cons: &mut Consumer<f32>, out: &mut [f32], rate: usize, main: bool, shared: &Shared) {
         let needed = out.len();
+        let ramp = (rate / 500).max(8);
+        let mut stop_now = false;
         if main {
             shared.out_cb_max.fetch_max(needed as u32, Ordering::Relaxed);
-            if shared.reprime.swap(false, Ordering::Relaxed) {
-                self.primed = false;
+            if shared.reprime.swap(false, Ordering::Relaxed) && self.primed {
+                stop_now = true;
             }
         }
         let queued = cons.slots();
@@ -614,22 +621,53 @@ impl OutputState {
         }
         if !self.primed && cons.slots() >= prebuffer {
             self.primed = true;
+            self.fade_in = ramp;
         }
-        for o in out.iter_mut() {
-            *o = if self.primed {
-                match cons.pop() {
-                    Ok(s) => s,
-                    Err(_) => {
-                        self.primed = false;
-                        if main {
-                            shared.underruns.fetch_add(1, Ordering::Relaxed);
-                        }
-                        0.0
-                    }
+        // Where this callback has to stop playing: (fade start, stop index).
+        let mut stop: Option<(usize, usize)> = None;
+        if self.primed {
+            let avail = cons.slots();
+            if stop_now {
+                // Pause to refill: fade out on audio we have; the rest stays queued.
+                let len = ramp.min(avail).min(needed);
+                stop = Some((0, len));
+            } else if avail < needed {
+                // Running dry: fade out over the last of the audio.
+                let len = ramp.min(avail);
+                stop = Some((avail - len, avail));
+                if main {
+                    shared.underruns.fetch_add(1, Ordering::Relaxed);
                 }
-            } else {
-                0.0
-            };
+            }
+        }
+        for (i, o) in out.iter_mut().enumerate() {
+            if !self.primed {
+                *o = 0.0;
+                continue;
+            }
+            if let Some((_, end)) = stop {
+                if i >= end {
+                    self.primed = false;
+                    *o = 0.0;
+                    continue;
+                }
+            }
+            let mut s = cons.pop().unwrap_or(0.0);
+            if let Some((from, end)) = stop {
+                if i >= from {
+                    s *= (end - i - 1) as f32 / (end - from) as f32;
+                }
+            }
+            if self.fade_in > 0 {
+                s *= 1.0 - self.fade_in as f32 / ramp as f32;
+                self.fade_in -= 1;
+            }
+            *o = s;
+        }
+        if let Some((_, end)) = stop {
+            if end >= needed {
+                self.primed = false;
+            }
         }
     }
 }
@@ -1470,7 +1508,8 @@ mod tests {
         assert_eq!(shared.underruns.load(Ordering::Relaxed), 0, "priming is not a glitch");
         let (_p, mut c) = queue(2_000);
         st.fill(&mut c, &mut out, 48_000, true, &shared);
-        assert_eq!(out[1], 1e-4, "plays in order once primed");
+        assert_eq!(out[200], 200e-4, "plays in order once primed (after a 2 ms fade-in)");
+        assert!(out[1] < 1e-4 && out[1] >= 0.0, "starts with a fade-in");
         assert_eq!(shared.out_cb_max.load(Ordering::Relaxed), 480, "records callback size");
     }
 
@@ -1483,7 +1522,10 @@ mod tests {
         st.fill(&mut c, &mut out, 48_000, true, &shared); // primed, plays 1000
         st.fill(&mut c, &mut out, 48_000, true, &shared); // 500 left → runs dry once
         assert_eq!(shared.underruns.load(Ordering::Relaxed), 1);
-        assert!(out[600..].iter().all(|&v| v == 0.0));
+        assert!(out[500..].iter().all(|&v| v == 0.0));
+        // ...fading out over the last 2 ms instead of cutting off
+        assert_eq!(out[399], (1_000 + 399) as f32 * 1e-4);
+        assert!(out[499].abs() < 1e-6 && out[450] < out[420] && out[420] < out[402]);
         // a little more arrives — still below prebuffer → silence, no extra glitch count
         for _ in 0..100 {
             p.push(0.5).unwrap();
@@ -1491,6 +1533,21 @@ mod tests {
         st.fill(&mut c, &mut out, 48_000, true, &shared);
         assert_eq!(shared.underruns.load(Ordering::Relaxed), 1);
         assert!(out.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn reprime_pauses_with_a_fade_and_keeps_the_audio() {
+        let shared = Shared::new();
+        let mut st = OutputState::default();
+        let (_p, mut c) = queue(4_000);
+        let mut out = vec![0f32; 480];
+        st.fill(&mut c, &mut out, 48_000, true, &shared); // primed, plays 480
+        shared.reprime.store(true, Ordering::Relaxed);
+        st.fill(&mut c, &mut out, 48_000, true, &shared);
+        assert!(out[0] > 0.0 && out[95].abs() < 1e-6, "fades out over 2 ms");
+        assert!(out[96..].iter().all(|&v| v == 0.0), "then pauses");
+        assert_eq!(c.slots(), 4_000 - 480 - 96, "the rest stays queued for after the pause");
+        assert_eq!(shared.underruns.load(Ordering::Relaxed), 0, "a planned pause isn't a glitch");
     }
 
     #[test]
