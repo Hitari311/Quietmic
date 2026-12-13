@@ -35,6 +35,13 @@ codegen-units = 1
 panic = "abort"
 strip = true # no debug symbols in the shipped exe (smaller download)
 
+# CI tests: release speed without the slow link-time optimization of the shipped exe.
+[profile.citest]
+inherits = "release"
+lto = false
+codegen-units = 16
+strip = false
+
 # The neural net must be optimized even in debug builds or it won't run in real time.
 [profile.dev.package."*"]
 opt-level = 3

@@ -1,7 +1,14 @@
 name: Build QuietMic (Windows)
 
+# Private repositories get a limited number of Actions minutes per month (Windows minutes count
+# double), so builds skip what can't change the app: docs-only pushes don't build at all, and the
+# audio evaluation (downloads + model runs) only runs when audio code changed.
 on:
   push:
+    paths-ignore:
+      - '**.md'
+      - 'tools/**'
+      - '.gitignore'
   workflow_dispatch:
 
 permissions:
@@ -18,11 +25,29 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # to see which files this push changed
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Decide whether the audio evaluation is needed
+        id: eval
+        shell: bash
+        run: |
+          before="${{ github.event.before }}"
+          run=true
+          if [ "${{ github.event_name }}" = "push" ] && git cat-file -e "$before^{commit}" 2>/dev/null; then
+            changed=$(git diff --name-only "$before" "${{ github.sha }}")
+            echo "changed files:"; echo "$changed"
+            if ! echo "$changed" | grep -qE '^(src/(dsp|engine|eval|resample|updater)\.rs|Cargo\.(toml|lock)|\.github/)'; then run=false; fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "audio evaluation: $run"
+      # Tests use the "citest" profile (release speed, no link-time optimization): same code,
+      # much faster to compile than the shipped exe.
       - name: Test
-        run: cargo test --release -- --nocapture
+        run: cargo test --profile citest -- --nocapture
       - name: Evaluate on real speech with keyboard clicks
+        if: steps.eval.outputs.run == 'true'
         continue-on-error: true
         shell: bash
         run: |
@@ -60,9 +85,9 @@ jobs:
           done
           echo "female speech files: $F"
           if [ -n "$F" ]; then export QUIETMIC_EVAL_CLEAN_F="$F"; fi
-          QUIETMIC_EVAL_GH_TOKEN="${{ github.token }}" QUIETMIC_EVAL_WAV="$PWD/noisy.wav" cargo test --release eval -- --ignored --nocapture
+          QUIETMIC_EVAL_GH_TOKEN="${{ github.token }}" QUIETMIC_EVAL_WAV="$PWD/noisy.wav" cargo test --profile citest eval -- --ignored --nocapture
       - name: Upload evaluation audio (listen to before/after)
-        if: always()
+        if: always() && steps.eval.outputs.run == 'true'
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
@@ -92,6 +117,15 @@ jobs:
         run: |
           # Checksum for the auto-updater (it refuses a download that doesn't match).
           (cd target/release && sha256sum quietmic.exe > quietmic.exe.sha256)
+          # Pin the exact dependency versions this build was tested with (once): later builds
+          # then can't pick up a different crate version by surprise.
+          if ! git ls-files --error-unmatch Cargo.lock >/dev/null 2>&1 && [ -f Cargo.lock ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add Cargo.lock
+            git commit -m "Pin dependency versions (Cargo.lock from a passing build)"
+            git push origin HEAD:main || echo "couldn't push Cargo.lock (main moved on) — next build will try again"
+          fi
           gh release delete latest -y --cleanup-tag || true
           gh release create latest target/release/quietmic.exe target/release/quietmic.exe.sha256 \
             --prerelease --target "${{ github.sha }}" \
