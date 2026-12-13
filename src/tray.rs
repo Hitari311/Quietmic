@@ -12,12 +12,50 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 
 use crate::engine::Shared;
 
-pub struct Tray {
+/// The tray icon and its check items live on the main (UI) thread. The tray-menu and
+/// global-hotkey libraries also deliver their events on that thread, so their handlers can
+/// update the tray directly — even while the window is hidden and egui isn't redrawing.
+struct TrayState {
     icon: TrayIcon,
     toggle: CheckMenuItem,
     mute: CheckMenuItem,
-    shown_on: std::cell::Cell<bool>,
+    shown_on: bool,
+    last: Option<(bool, bool)>,
 }
+
+thread_local! {
+    static STATE: std::cell::RefCell<Option<TrayState>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Make the tray match the current state (checkmarks, grey icon when off, tooltip).
+/// Safe to call from any thread: off the main thread it simply does nothing.
+pub fn sync(enabled: bool, muted: bool) {
+    STATE.with(|st| {
+        if let Ok(mut g) = st.try_borrow_mut() {
+            if let Some(t) = g.as_mut() {
+                if t.last == Some((enabled, muted)) {
+                    return; // nothing changed (the window calls this every frame)
+                }
+                t.last = Some((enabled, muted));
+                t.toggle.set_checked(enabled);
+                t.mute.set_checked(muted);
+                if t.shown_on != enabled {
+                    t.shown_on = enabled;
+                    let _ = t.icon.set_icon(make_icon(enabled));
+                }
+                let tip = match (enabled, muted) {
+                    (_, true) => "QuietMic — MIC MUTED",
+                    (true, false) => "QuietMic — noise suppression ON",
+                    (false, false) => "QuietMic — noise suppression OFF",
+                };
+                let _ = t.icon.set_tooltip(Some(tip));
+            }
+        }
+    });
+}
+
+/// Marker that the tray exists (the state itself is in `STATE`).
+pub struct Tray;
 
 impl Tray {
     pub fn new(ctx: egui::Context, shared: Arc<Shared>) -> Option<Self> {
@@ -29,6 +67,7 @@ impl Tray {
         menu.append_items(&[&show, &toggle, &mute, &PredefinedMenuItem::separator(), &quit]).ok()?;
 
         let on = shared.enabled.load(Ordering::Relaxed);
+        let shared_muted0 = shared.muted.load(Ordering::Relaxed);
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_tooltip("QuietMic — AI noise suppression")
@@ -54,36 +93,22 @@ impl Tray {
             } else if e.id == toggle_id {
                 let on = !shared.enabled.load(Ordering::Relaxed);
                 shared.enabled.store(on, Ordering::Relaxed);
+                sync(on, shared.muted.load(Ordering::Relaxed));
                 ctx.request_repaint();
                 crate::persist_enabled(on);
             } else if e.id == mute_id {
                 let m = !shared.muted.load(Ordering::Relaxed);
                 shared.muted.store(m, Ordering::Relaxed);
+                sync(shared.enabled.load(Ordering::Relaxed), m);
                 crate::engine::play_mute_cue(m);
                 ctx.request_repaint();
             } else if e.id == quit_id {
                 std::process::exit(0);
             }
         }));
-        Some(Self { icon, toggle, mute, shown_on: std::cell::Cell::new(on) })
-    }
-
-    /// Keep the tray checkbox in sync when suppression is toggled from the window.
-    pub fn set_muted(&self, m: bool) {
-        self.mute.set_checked(m);
-    }
-
-    pub fn set_enabled(&self, on: bool) {
-        self.toggle.set_checked(on);
-        if self.shown_on.get() != on {
-            self.shown_on.set(on);
-            let _ = self.icon.set_icon(make_icon(on));
-            let _ = self.icon.set_tooltip(Some(if on {
-                "QuietMic — noise suppression ON"
-            } else {
-                "QuietMic — noise suppression OFF"
-            }));
-        }
+        STATE.with(|st| *st.borrow_mut() = Some(TrayState { icon, toggle, mute, shown_on: on, last: None }));
+        sync(on, shared_muted0);
+        Some(Self)
     }
 }
 

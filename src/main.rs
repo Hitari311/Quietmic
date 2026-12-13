@@ -371,9 +371,8 @@ impl eframe::App for App {
             save_settings(&self.s);
         }
         #[cfg(windows)]
-        if let Some(t) = &self.tray {
-            t.set_enabled(self.s.enabled);
-            t.set_muted(self.shared.muted.load(Ordering::Relaxed));
+        if self.tray.is_some() {
+            tray::sync(self.s.enabled, self.shared.muted.load(Ordering::Relaxed));
         }
         // Closing the window hides it to the tray; the mic keeps working in Discord/Telegram.
         #[cfg(windows)]
@@ -812,8 +811,8 @@ impl eframe::App for App {
             self.push_settings();
             save_settings(&self.s);
             #[cfg(windows)]
-            if let Some(t) = &self.tray {
-                t.set_enabled(self.s.enabled);
+            if self.tray.is_some() {
+                tray::sync(self.s.enabled, self.shared.muted.load(Ordering::Relaxed));
             }
         }
         if restart && self.want_running {
