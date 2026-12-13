@@ -201,10 +201,10 @@ pub mod sim {
                 if d.stalled.load(Ordering::Relaxed) { return true; }
                 buf.clear();
                 for _ in 0..d.frames {
-                    let t = n as f32 / d.rate as f32;
+                    let t = n as f64 / d.rate as f64; // f64: an f32 clock loses precision within minutes
                     for c in 0..ch {
                         let (hz, a) = d.tone.get(c).copied().unwrap_or((0.0, 0.0));
-                        buf.push(T::sim_from_f32(if hz > 0.0 { a * (2.0 * std::f32::consts::PI * hz * t).sin() } else { 0.0 }));
+                        buf.push(T::sim_from_f32(if hz > 0.0 { a * ((2.0 * std::f64::consts::PI * hz as f64 * t).sin() as f32) } else { 0.0 }));
                     }
                     n += 1;
                 }
@@ -225,6 +225,7 @@ pub mod sim {
             let mut buf: Vec<T> = vec![T::sim_from_f32(0.0); d.frames * ch];
             let mut mono = Vec::with_capacity(d.frames);
             let unplugged = clocked(period, d.jitter, &stop, &d.gen, || {
+                if d.stalled.load(Ordering::Relaxed) { return true; }
                 data(&mut buf, &OutputCallbackInfo);
                 mono.clear();
                 mono.extend(buf.chunks(ch).map(|f| f[0].sim_to_f32()));

@@ -325,3 +325,56 @@ fn sim_mashing_start_stop_never_hangs() {
     assert!(wait_until(3.0, || !shared.running.load(Ordering::Relaxed)));
     assert_eq!(shared.status(), "Stopped");
 }
+
+#[test]
+fn sim_sleep_and_resume() {
+    let _s = sim::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    sim::reset();
+    sim::mic("Mic", 48_000, 1, vec![(200.0, 0.3)]).plug();
+    sim::speaker("CABLE Input", 48_000, 2, 480).plug();
+    let shared = Shared::new();
+    let host = AudioHost::spawn(shared.clone());
+    host.run(cfg(Some("Mic"), "CABLE Input"));
+    assert!(wait_until(5.0, || shared.running.load(Ordering::Relaxed)));
+    std::thread::sleep(Duration::from_millis(500));
+    // The PC sleeps: every device stops calling back (no errors), then wakes up 5 s later.
+    sim::stall("Mic", true);
+    sim::stall("CABLE Input", true);
+    std::thread::sleep(Duration::from_secs(5));
+    let _ = sim::take_output("CABLE Input");
+    sim::stall("Mic", false);
+    sim::stall("CABLE Input", false);
+    let t = Instant::now();
+    let mut x = Vec::new();
+    assert!(wait_until(10.0, || {
+        x.extend(sim::take_output("CABLE Input"));
+        x.len() > 9_600 && report(&x[x.len() - 9_600..], 48_000.0).gaps == 0 && report(&x[x.len() - 9_600..], 48_000.0).peak > 0.25
+    }), "no clean audio after resume: {}", shared.status());
+    eprintln!("resume → clean audio after {:.1} s, buffer {:.0} ms", t.elapsed().as_secs_f32(), shared.buffer_ms());
+    std::thread::sleep(Duration::from_secs(2));
+    let r = report(&settle("CABLE Input", 2.0), 48_000.0);
+    assert_eq!(r.gaps, 0);
+    assert!(shared.buffer_ms() < 60.0, "buffer stuck high after resume: {}", shared.buffer_ms());
+}
+
+/// Two minutes of a realistic messy setup (44.1 kHz mic, cable 0.2 % fast with late callbacks).
+/// Opt-in: `./run.sh --ignored sim_long_run --nocapture`.
+#[test]
+#[ignore]
+fn sim_long_run() {
+    let _s = sim::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    sim::reset();
+    sim::mic("Mic", 44_100, 1, vec![(200.0, 0.3)]).jitter(4).plug();
+    sim::speaker("CABLE Input", 48_000, 2, 480).drift(0.002).jitter(12).plug();
+    let shared = Shared::new();
+    let host = AudioHost::spawn(shared.clone());
+    host.run(cfg(Some("Mic"), "CABLE Input"));
+    assert!(wait_until(5.0, || shared.running.load(Ordering::Relaxed)));
+    let mut gaps = 0;
+    for s in 0..24 {
+        let r = report(&settle("CABLE Input", 5.0), 48_000.0);
+        gaps += r.gaps;
+        eprintln!("{:>3} s: buffer {:.0} ms, underruns {}, drops {}, gaps {}, max step {:.4}", (s + 1) * 5, shared.buffer_ms(), shared.underruns.load(Ordering::Relaxed), shared.drops.load(Ordering::Relaxed), r.gaps, r.max_step);
+    }
+    assert!(gaps <= 1, "{gaps} dropouts in 2 minutes");
+}
