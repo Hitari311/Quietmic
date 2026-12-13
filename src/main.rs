@@ -154,7 +154,7 @@ struct App {
     first_frame: bool,
     _lock: Option<platform::InstanceLock>,
     /// Voice-test playback (dropping it stops playback).
-    player: Option<cpal::Stream>,
+    player: Option<engine::ClipPlayer>,
     clip_seen: u64,
     clip_warn_until: Option<Instant>,
     #[cfg(windows)]
@@ -361,6 +361,11 @@ impl eframe::App for App {
             self.clip_warn_until = Some(Instant::now() + Duration::from_secs(6));
         }
         let clip_warn = self.clip_warn_until.map_or(false, |t| Instant::now() < t);
+
+        // Voice-test playback ends by itself at the end of the clip.
+        if self.player.as_ref().map_or(false, |p| p.finished()) {
+            self.player = None;
+        }
 
         // Peak meters with a little decay so they're readable.
         self.in_meter = (self.in_meter - 1.5).max(db(self.shared.in_peak()));

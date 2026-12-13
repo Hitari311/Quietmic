@@ -48,6 +48,26 @@ fn ld(a: &AtomicU32) -> f32 {
     f32::from_bits(a.load(Ordering::Relaxed))
 }
 
+/// Calls a generic stream builder with the Rust sample type matching a device's format
+/// (all formats cpal can report: 8/16/32/64-bit integers, signed/unsigned, and floats).
+macro_rules! with_sample_type {
+    ($fmt:expr, $f:ident ( $($arg:expr),* )) => {
+        match $fmt {
+            SampleFormat::F32 => $f::<f32>($($arg),*),
+            SampleFormat::F64 => $f::<f64>($($arg),*),
+            SampleFormat::I8 => $f::<i8>($($arg),*),
+            SampleFormat::I16 => $f::<i16>($($arg),*),
+            SampleFormat::I32 => $f::<i32>($($arg),*),
+            SampleFormat::I64 => $f::<i64>($($arg),*),
+            SampleFormat::U8 => $f::<u8>($($arg),*),
+            SampleFormat::U16 => $f::<u16>($($arg),*),
+            SampleFormat::U32 => $f::<u32>($($arg),*),
+            SampleFormat::U64 => $f::<u64>($($arg),*),
+            f => Err(anyhow!("unsupported sample format {f:?}")),
+        }
+    };
+}
+
 /// State shared between the GUI and the audio threads. Lock-free except `status`.
 pub struct Shared {
     pub enabled: AtomicBool,
@@ -387,13 +407,10 @@ impl Engine {
 
         // From here on, if anything fails the `running` flag must be cleared so the worker exits.
         let built = (|| -> Result<(Stream, Stream, Option<Stream>)> {
-            let in_stream = match in_sup.sample_format() {
-                SampleFormat::F32 => build_input::<f32>(&in_dev, &in_cfg, in_prod, dsp_thread, shared.clone()),
-                SampleFormat::I16 => build_input::<i16>(&in_dev, &in_cfg, in_prod, dsp_thread, shared.clone()),
-                SampleFormat::U16 => build_input::<u16>(&in_dev, &in_cfg, in_prod, dsp_thread, shared.clone()),
-                SampleFormat::I32 => build_input::<i32>(&in_dev, &in_cfg, in_prod, dsp_thread, shared.clone()),
-                f => Err(anyhow!("unsupported mic sample format {f:?}")),
-            }?;
+            let in_stream = with_sample_type!(
+                in_sup.sample_format(),
+                build_input(&in_dev, &in_cfg, in_prod, dsp_thread, shared.clone())
+            )?;
             let out_stream = build_output_any(&out, out_cons, true, shared.clone())?;
             let mon_stream = match (&mon, mon_cons) {
                 (Some(m), Some(c)) => build_output_any(m, c, false, shared.clone()).ok(),
@@ -577,13 +594,7 @@ fn build_output_any(o: &OutSide, cons: Consumer<f32>, main: bool, shared: Arc<Sh
     let rate = o.cfg.sample_rate.0 as usize;
     // The queue is held near the (adaptive) buffer target by drift control in the DSP thread; no
     // audio is ever cut for that. Only after a real stall do we drop audio.
-    match o.sup.sample_format() {
-        SampleFormat::F32 => build_output::<f32>(&o.dev, &o.cfg, cons, rate, main, shared),
-        SampleFormat::I16 => build_output::<i16>(&o.dev, &o.cfg, cons, rate, main, shared),
-        SampleFormat::U16 => build_output::<u16>(&o.dev, &o.cfg, cons, rate, main, shared),
-        SampleFormat::I32 => build_output::<i32>(&o.dev, &o.cfg, cons, rate, main, shared),
-        f => Err(anyhow!("unsupported output sample format {f:?}")),
-    }
+    with_sample_type!(o.sup.sample_format(), build_output(&o.dev, &o.cfg, cons, rate, main, shared))
 }
 
 fn build_output<T>(
@@ -859,25 +870,32 @@ fn dsp_loop(
 }
 
 
-/// Plays a 48 kHz clip once on an output device (None = system default). Drop the stream to stop.
-pub fn play_clip(device: Option<&str>, clip_48k: &[f32]) -> Result<Stream> {
+/// A voice-test clip being played. Drop it to stop; `finished()` turns true at the end.
+pub struct ClipPlayer {
+    _stream: Stream,
+    done: Arc<AtomicBool>,
+}
+
+impl ClipPlayer {
+    pub fn finished(&self) -> bool {
+        self.done.load(Ordering::Relaxed)
+    }
+}
+
+/// Plays a 48 kHz clip once on an output device (None = system default).
+pub fn play_clip(device: Option<&str>, clip_48k: &[f32]) -> Result<ClipPlayer> {
     let o = open_out(device).context("opening playback device")?;
     let mut rs = Resampler::new(MODEL_SR, o.cfg.sample_rate.0);
     let mut data = Vec::with_capacity(clip_48k.len() * 2);
     rs.process(clip_48k, &mut data);
     let data = Arc::new(data);
-    let stream = match o.sup.sample_format() {
-        SampleFormat::F32 => clip_stream::<f32>(&o, data),
-        SampleFormat::I16 => clip_stream::<i16>(&o, data),
-        SampleFormat::U16 => clip_stream::<u16>(&o, data),
-        SampleFormat::I32 => clip_stream::<i32>(&o, data),
-        f => Err(anyhow!("unsupported output sample format {f:?}")),
-    }?;
+    let done = Arc::new(AtomicBool::new(false));
+    let stream = with_sample_type!(o.sup.sample_format(), clip_stream(&o, data, done.clone()))?;
     stream.play()?;
-    Ok(stream)
+    Ok(ClipPlayer { _stream: stream, done })
 }
 
-fn clip_stream<T>(o: &OutSide, data: Arc<Vec<f32>>) -> Result<Stream>
+fn clip_stream<T>(o: &OutSide, data: Arc<Vec<f32>>, done: Arc<AtomicBool>) -> Result<Stream>
 where
     T: SizedSample + FromSample<f32>,
 {
@@ -889,6 +907,9 @@ where
             for frame in out.chunks_mut(ch) {
                 let s = data.get(pos).copied().unwrap_or(0.0);
                 pos += 1;
+                if pos >= data.len() {
+                    done.store(true, Ordering::Relaxed);
+                }
                 let v = T::from_sample(s);
                 for x in frame.iter_mut() {
                     *x = v;
