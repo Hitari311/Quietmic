@@ -10,7 +10,7 @@ deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet", tag = "v0.5.6
 ndarray = "0.15"
 cpal = "0.15"
 rtrb = "0.3"
-eframe = { version = "0.27", default-features = false, features = ["default_fonts", "glow"] }
+eframe = { version = "0.27", default-features = false, features = ["default_fonts", "glow", "persistence"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dirs = "5"
