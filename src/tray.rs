@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use eframe::egui;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::engine::Shared;
 
@@ -35,6 +35,15 @@ impl Tray {
             .with_icon(make_icon(on)?)
             .build()
             .ok()?;
+
+        // Left-click on the icon brings the window back (right-click opens the menu).
+        let click_ctx = ctx.clone();
+        TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+                show_window();
+                click_ctx.request_repaint();
+            }
+        }));
 
         let (show_id, toggle_id, quit_id) = (show.id().clone(), toggle.id().clone(), quit.id().clone());
         let mute_id = mute.id().clone();

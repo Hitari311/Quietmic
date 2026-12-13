@@ -46,8 +46,8 @@ Real mic ──► QuietMic (DeepFilterNet3 → voice gate → volume/limiter) �
 (Discord, Telegram, OBS…), **Ctrl+Alt+N** toggles noise suppression. Also in the tray menu.
 
 **Tray:** closing the window keeps QuietMic running in the system tray (like Krisp), so Discord /
-Telegram keep getting your clean voice. Right-click the tray icon to show the window, toggle noise
-suppression, or quit. The audio engine runs on its own background thread, so auto-reconnect keeps
+Telegram keep getting your clean voice. Left-click the tray icon to show the window; right-click for
+the menu (show, noise suppression, mute, quit). The audio engine runs on its own background thread, so auto-reconnect keeps
 working while the window is hidden.
 
 QuietMic reconnects by itself if a device is unplugged or Windows changes its format, and keeps
