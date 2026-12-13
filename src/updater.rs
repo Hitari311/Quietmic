@@ -29,6 +29,7 @@ const EXE_ASSET: &str = "quietmic.exe";
 const SHA_ASSET: &str = "quietmic.exe.sha256";
 const FIRST_CHECK: Duration = Duration::from_secs(20);
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
+const RETRY_AFTER: Duration = Duration::from_secs(30 * 60);
 /// Automatic restart into a downloaded update only after this long without any voice going out.
 const QUIET_FOR: Duration = Duration::from_secs(10 * 60);
 
@@ -119,7 +120,9 @@ impl Updater {
                         let g = i2.lock().unwrap_or_else(|e| e.into_inner());
                         let due = match g.last_check {
                             None => started.elapsed() >= FIRST_CHECK,
-                            Some(t) => t.elapsed() >= CHECK_EVERY,
+                            // After a failure (e.g. no network yet right after boot) try again
+                            // in half an hour instead of waiting 6 hours.
+                            Some(t) => t.elapsed() >= if matches!(g.status, Status::Failed(_)) { RETRY_AFTER } else { CHECK_EVERY },
                         };
                         (g.enabled, g.token.clone(), matches!(g.status, Status::Ready(_)), due)
                     };
