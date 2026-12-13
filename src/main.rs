@@ -787,6 +787,15 @@ impl eframe::App for App {
                             self.updater.restart_now();
                         }
                     });
+                    if matches!(upd, updater::Status::Ready(_)) {
+                        let notes = self.updater.notes();
+                        if !notes.is_empty() {
+                            ui.label("What's new:");
+                            for n in notes {
+                                ui.small(format!("• {n}"));
+                            }
+                        }
+                    }
                     if upd == updater::Status::NeedsToken || !self.s.github_token.is_empty() {
                         ui.horizontal(|ui| {
                             ui.label("GitHub token");

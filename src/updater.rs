@@ -70,6 +70,8 @@ struct Inner {
     token: String,
     enabled: bool,
     last_check: Option<Instant>,
+    /// "What's new": commit messages between this build and the downloaded one, newest first.
+    notes: Vec<String>,
 }
 
 pub struct Updater {
@@ -93,7 +95,7 @@ impl Updater {
         } else {
             Status::Off
         };
-        let inner = Arc::new(Mutex::new(Inner { status, token, enabled, last_check: None }));
+        let inner = Arc::new(Mutex::new(Inner { status, token, enabled, last_check: None, notes: Vec::new() }));
         let (wake, rx) = channel::<()>();
         let restart = Arc::new(AtomicBool::new(false));
         let (i2, r2) = (inner.clone(), restart.clone());
@@ -153,8 +155,9 @@ impl Updater {
                     let mut g = i2.lock().unwrap_or_else(|e| e.into_inner());
                     g.last_check = Some(Instant::now());
                     g.status = match result {
-                        Ok(Some(v)) => {
+                        Ok(Some((v, notes))) => {
                             log(&format!("update {v} installed; runs after a restart"));
+                            g.notes = notes;
                             Status::Ready(v)
                         }
                         Ok(None) => Status::UpToDate,
@@ -172,6 +175,10 @@ impl Updater {
 
     pub fn status(&self) -> Status {
         self.inner.lock().map(|g| g.status.clone()).unwrap_or(Status::Waiting)
+    }
+
+    pub fn notes(&self) -> Vec<String> {
+        self.inner.lock().map(|g| g.notes.clone()).unwrap_or_default()
     }
 
     pub fn check_now(&self) {
@@ -317,8 +324,8 @@ pub fn is_update(mine: &str, release_commit: &str) -> bool {
     r.len() >= 7 && r.chars().all(|c| c.is_ascii_hexdigit()) && !r.starts_with(&mine.to_ascii_lowercase()) && !mine.to_ascii_lowercase().starts_with(&r)
 }
 
-/// Returns Ok(Some(short id)) when an update was downloaded and swapped in.
-fn check_and_install(mine: &str, token: &str, exe: &Path, progress: impl Fn(Status)) -> Result<Option<String>, CheckError> {
+/// Returns Ok(Some((short id, what's new))) when an update was downloaded and swapped in.
+fn check_and_install(mine: &str, token: &str, exe: &Path, progress: impl Fn(Status)) -> Result<Option<(String, Vec<String>)>, CheckError> {
     let api = format!("https://api.github.com/repos/{REPO}/releases/tags/latest");
     let (code, body) = http_get(&api, token, "application/vnd.github+json")?;
     match code {
@@ -365,7 +372,12 @@ fn check_and_install(mine: &str, token: &str, exe: &Path, progress: impl Fn(Stat
         return Err(e.into());
     }
     swap_in(exe, &tmp)?;
-    Ok(Some(short))
+    let notes = http_get(&format!("https://api.github.com/repos/{REPO}/compare/{mine}...{}", rel.commit), token, "application/vnd.github+json")
+        .ok()
+        .filter(|(c, _)| *c == 200)
+        .map(|(_, b)| parse_compare(&String::from_utf8_lossy(&b)))
+        .unwrap_or_default();
+    Ok(Some((short, notes)))
 }
 
 /// Replace the running exe: running → quietmic.old.exe, download → original name.
@@ -399,6 +411,28 @@ fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
         std::thread::sleep(Duration::from_millis(250 * (i + 1)));
     }
     Err(last.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
+
+/// Commit subjects from GitHub's compare API, newest first, at most 20 (+ "…and N more").
+pub fn parse_compare(json: &str) -> Vec<String> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else { return Vec::new() };
+    let mut out: Vec<String> = v["commits"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .rev()
+                .filter_map(|c| c["commit"]["message"].as_str())
+                .map(|m| m.lines().next().unwrap_or("").trim().to_string())
+                .filter(|m| !m.is_empty() && !m.starts_with("Merge "))
+                .collect()
+        })
+        .unwrap_or_default();
+    let total = out.len();
+    if total > 20 {
+        out.truncate(20);
+        out.push(format!("…and {} more", total - 20));
+    }
+    out
 }
 
 pub fn parse_sha_file(text: &str) -> Option<String> {
@@ -508,6 +542,18 @@ mod tests {
     }
 
     #[test]
+    fn compare_notes() {
+        let j = r#"{"commits":[{"commit":{"message":"First change\n\nbody"}},{"commit":{"message":"Merge branch x"}},{"commit":{"message":"Second change"}}]}"#;
+        assert_eq!(parse_compare(j), vec!["Second change".to_string(), "First change".to_string()]);
+        let many = format!(r#"{{"commits":[{}]}}"#, (0..25).map(|i| format!(r#"{{"commit":{{"message":"c{i}"}}}}"#)).collect::<Vec<_>>().join(","));
+        let n = parse_compare(&many);
+        assert_eq!(n.len(), 21);
+        assert_eq!(n[0], "c24");
+        assert_eq!(n[20], "…and 5 more");
+        assert!(parse_compare("x").is_empty());
+    }
+
+    #[test]
     fn update_decision() {
         let rel = "a337abaf00d1c0ffee0123456789abcdef012345";
         assert!(!is_update(rel, rel));
@@ -558,9 +604,9 @@ mod tests {
         let fake_old = "0000000000000000000000000000000000000000";
         let r = check_and_install(fake_old, &token, &exe, |s| println!("updater: {}", s.text()));
         match r {
-            Ok(Some(v)) => {
+            Ok(Some((v, notes))) => {
                 let data = std::fs::read(&exe).unwrap();
-                println!("updater: installed {v}, {} bytes", data.len());
+                println!("updater: installed {v}, {} bytes; what's new: {} lines", data.len(), notes.len());
                 assert_eq!(&data[..2], b"MZ");
                 assert_eq!(std::fs::read(dir.join(OLD_NAME)).unwrap(), b"old build");
                 // Same commit as the release → nothing to do.
