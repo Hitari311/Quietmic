@@ -596,14 +596,12 @@ fn sweep(list: &str) {
         d.min_db_thresh, d.max_db_erb_thresh, d.max_db_df_thresh
     );
     println!("{:<20} {:<26} {:>10} {:>9} {:>12} {:>12} {:>11}", "noise", "thresholds", "voice", "flutter", "dips>6dB", "noise left", "soft voice");
-    let variants: [(&str, Option<(f32, f32, f32)>, Option<f32>); 7] = [
+    let variants: [(&str, Option<(f32, f32, f32)>, Option<f32>); 5] = [
         ("library default", None, None),
         ("df = erb (-10/30/30)", Some((-10.0, 30.0, 30.0)), None),
         ("old APP + post-filter 0.02", Some((-10.0, 30.0, 30.0)), Some(0.02)),
         ("old APP + post-filter 0.05", Some((-10.0, 30.0, 30.0)), Some(0.05)),
         ("APP (-5/30/30)", Some((-5.0, 30.0, 30.0)), None),
-        ("try -5/35/35", Some((-5.0, 35.0, 35.0)), None),
-        ("try -5/30/40", Some((-5.0, 30.0, 40.0)), None),
     ];
     // Collect problems and report them at the end, so the whole table is always printed.
     let mut problems = Vec::new();
@@ -637,9 +635,10 @@ fn sweep(list: &str) {
             let noise_out: f64 = pauses.iter().map(|&k| fe(o, k)).sum();
             if vname.starts_with("APP") && snr >= 20.0 {
                 // The app's settings (engine::model_params): the voice must keep its level.
-                // (1.5 dB: VoiceBank's female voice measures 1.2 dB at 30 dB SNR with every
-                // threshold setting, while the library default flutters by ~5 dB.)
-                if sd >= 1.5 {
+                // (2 dB: VoiceBank's female voice measures 1.2–1.5 dB at 20–30 dB SNR with every
+                // threshold setting tried — it's the voice, not the settings — while the library
+                // default flutters by ~5 dB.)
+                if sd >= 2.0 {
                     problems.push(format!("voice flutters by {sd:.1} dB at {kind} {snr} dB"));
                 }
                 if 10.0 * (total / ref_total).log10() <= -1.0 {

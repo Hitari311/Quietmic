@@ -328,7 +328,7 @@ fn check_and_install(mine: &str, token: &str, progress: impl Fn(Status)) -> Resu
     let want_sha = match rel.sha_id {
         Some(id) => {
             let (_, b) = download_asset(id, token, None)?;
-            Some(parse_sha_file(&String::from_utf8_lossy(&b)).ok_or("bad checksum file")?)
+            Some(parse_sha_file(&String::from_utf8_lossy(&b)).ok_or_else(|| "bad checksum file".to_string())?)
         }
         None => None,
     };
