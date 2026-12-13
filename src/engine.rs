@@ -822,6 +822,8 @@ fn dsp_loop(
     // back after a quiet minute (like a call app's jitter buffer).
     let mut extra_ms = 0.0f64;
     let mut seen_underruns = shared.underruns.load(Ordering::Relaxed);
+    let mut seen_drops = shared.drops.load(Ordering::Relaxed);
+    let mut last_drift = Instant::now();
     let mut calm_since = Instant::now();
     let mut last_target = TARGET_QUEUE_MS;
     // Callback size = the largest request of the last ~30 s (6 windows of 5 s), so one odd
@@ -1038,6 +1040,12 @@ fn dsp_loop(
         let gap_us = gap_windows.iter().copied().chain([shared.out_gap_max.load(Ordering::Relaxed)]).max().unwrap_or(0);
         // Lateness beyond normal scheduling noise (3 ms), capped (a sleep/resume isn't jitter).
         let late_ms = (gap_us as f64 / 1000.0 - cb_ms - 3.0).clamp(0.0, 100.0);
+        let d = shared.drops.load(Ordering::Relaxed);
+        if d != seen_drops {
+            seen_drops = d;
+            drift_out.reset_integral();
+            drift_mon.reset_integral();
+        }
         let u = shared.underruns.load(Ordering::Relaxed);
         if u > seen_underruns {
             seen_underruns = u;
@@ -1072,11 +1080,14 @@ fn dsp_loop(
 
         push_all(&mut out_prod, &out_buf);
         out_buf.clear();
-        rs_out.set_scale(drift_out.update(out_cap - out_prod.slots()));
+        let now = Instant::now();
+        let dt = now.duration_since(last_drift).as_secs_f64();
+        last_drift = now;
+        rs_out.set_scale(drift_out.update_dt(out_cap - out_prod.slots(), dt));
         if let Some(p) = mon_prod.as_mut() {
             push_all(p, &mon_buf);
             mon_buf.clear();
-            rs_mon.set_scale(drift_mon.update(mon_cap - p.slots()));
+            rs_mon.set_scale(drift_mon.update_dt(mon_cap - p.slots(), dt));
         }
     }
     shared.set_status("Stopped");
@@ -1634,7 +1645,9 @@ mod tests {
         assert!(out.iter().all(|s| s.abs() <= 1.0), "output exceeds full scale");
         let expected = 48_000.0 * 3.0;
         let ratio = out.len() as f32 / expected;
-        assert!((0.97..=1.01).contains(&ratio), "got {} samples, expected ~{expected}", out.len());
+        // The test drains the output instantly (no queue ever builds), so drift control stretches
+        // by its maximum (3.5 %); anything beyond that would mean lost or duplicated audio.
+        assert!((0.96..=1.036).contains(&ratio), "got {} samples, expected ~{expected}", out.len());
         // No sudden jumps (cut/inserted audio) anywhere, including across all the toggles.
         let max_step = out.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0f32, f32::max);
         assert!(max_step < 0.2, "discontinuity of {max_step}");
@@ -1870,9 +1883,9 @@ mod tests {
         let ratio = out_n as f64 / (48_000.0 * secs as f64);
         println!("one minute: {out_n} samples out (ratio {ratio:.5}), bad {bad}, CPU {:.0}%", shared.load() * 100.0);
         assert_eq!(bad, 0);
-        // drift control may stretch by up to 1 % when the consumer never builds a queue (here it
+        // drift control may stretch by up to 3.5 % when the consumer never builds a queue (here it
         // drains instantly), so allow that, but nothing beyond.
-        assert!((0.995..=1.011).contains(&ratio), "output/input ratio {ratio}");
+        assert!((0.995..=1.036).contains(&ratio), "output/input ratio {ratio}");
     }
 
     /// Real-time simulation of the "robotic voice on Telegram" case: a virtual cable that asks for

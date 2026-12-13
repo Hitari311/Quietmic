@@ -141,6 +141,9 @@ impl Resampler {
 pub struct DriftControl {
     target: f64,
     smoothed: f64,
+    prev: f64,
+    /// Smoothed trend of the queue level (fraction of real time; + = filling).
+    slope: f64,
     integ: f64,
     rate: f64,
 }
@@ -149,7 +152,7 @@ impl DriftControl {
     /// `target_ms`: desired queued audio; `rate`: device sample rate.
     pub fn new(target_ms: f64, rate: u32) -> Self {
         let target = target_ms / 1000.0 * rate as f64;
-        Self { target, smoothed: target, integ: 0.0, rate: rate as f64 }
+        Self { target, smoothed: target, prev: target, slope: 0.0, integ: 0.0, rate: rate as f64 }
     }
 
     /// Change the desired queue level (e.g. when the adaptive buffer grows).
@@ -159,12 +162,35 @@ impl DriftControl {
 
     /// Call every ~10 ms with the number of samples currently queued; returns the ratio scale.
     pub fn update(&mut self, queued: usize) -> f64 {
-        self.smoothed += (queued as f64 - self.smoothed) * 0.05;
+        self.update_dt(queued, 0.01)
+    }
+
+    /// `dt`: seconds since the previous update.
+    pub fn update_dt(&mut self, queued: usize, dt: f64) -> f64 {
+        let dt = dt.clamp(0.001, 0.2);
+        let a = 1.0 - (-dt / 0.2).exp(); // 0.2 s smoothing, whatever the update interval
+        self.smoothed += (queued as f64 - self.smoothed) * a;
         let err = (self.smoothed - self.target) / self.rate; // seconds
-        // Integral term absorbs a constant clock mismatch (up to ±0.8 %).
-        self.integ = (self.integ + err * 0.01).clamp(-0.008, 0.008);
-        // ±1 % max (≈ 17 cents); in practice it settles within a few hundredths of a percent.
-        (1.0 + err * 0.1 + self.integ).clamp(0.99, 1.01)
+        // Trend of the level: only used to stop integrating while the level is already heading
+        // back to the target (otherwise the integral overshoots and the level swings).
+        let inst = ((self.smoothed - self.prev) / self.rate / dt).clamp(-0.05, 0.05);
+        self.slope += (inst - self.slope) * (1.0 - (-dt / 0.5).exp());
+        self.prev = self.smoothed;
+        // Integral term absorbs a constant clock mismatch. Real devices are off by hundredths of
+        // a percent; a badly clocked one (offline simulation: 1.5 %) used to exceed the old
+        // ±0.8 % range and run dry every few seconds (50 ms gaps). Up to ±3 % now — a pitch change
+        // of half a semitone at worst, which only a broken device ever needs. The error fed to
+        // the integral is capped so a stall can't wind it up quickly.
+        if err * self.slope >= 0.0 {
+            self.integ = (self.integ + err.clamp(-0.02, 0.02) * dt).clamp(-0.03, 0.03);
+        }
+        (1.0 + err * 0.1 + self.integ).clamp(0.965, 1.035)
+    }
+
+    /// Forget the learned clock mismatch (after audio was thrown away in an emergency, the
+    /// queue level says nothing about the clocks).
+    pub fn reset_integral(&mut self) {
+        self.integ = 0.0;
     }
 }
 

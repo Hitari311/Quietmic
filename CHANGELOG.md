@@ -27,6 +27,11 @@
   and frame collection): ~121 ms with keyboard mode, ~90 ms without, at a 30 ms buffer.
 - "Copy diagnostics" explains the cable buffer size (cable callback size and lateness, mic
   chunk size, glitch margin).
+- Clock drift compensation handles badly clocked devices (up to ±3 %; was ±0.8 %): a cable
+  running 1.5 % fast used to run dry every few seconds (50 ms gaps); now it's glitch-free. The
+  correction no longer overshoots (it stops integrating while the level is already returning),
+  it works in real time steps (correct for Bluetooth mics' irregular updates), and it forgets
+  the learned mismatch after an emergency trim.
 - While reconnecting after an unplug / stalled mic, the window says "Reconnecting…" instead
   of "Stopped".
 - New test: every setting changed while talking (volume, strength, click settings, keyboard

@@ -417,3 +417,37 @@ fn sim_latency_matches_the_readout() {
         std::thread::sleep(Duration::from_millis(600)); // let the old streams wind down
     }
 }
+
+/// A badly clocked device (1.5 % off — beyond what drift control may correct without an audible
+/// pitch change): the audio must still never crackle; occasional crossfaded skips are OK.
+#[test]
+fn sim_badly_clocked_cable() {
+    let _s = sim::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for drift in [0.015f64, -0.015, 0.005, -0.005] {
+        let (r, u, u0, b) = run_case(
+            sim::mic("Mic", 48_000, 1, vec![(200.0, 0.3)]),
+            sim::speaker("CABLE Input", 48_000, 2, 480).drift(drift),
+            2,
+            15.0,
+        );
+        eprintln!("cable {:+.1} %: gaps {} longest {:.0} ms step {:.4}, underruns {u} (+{u0}), buffer {b:.0} ms", drift * 100.0, r.gaps, r.longest_gap_ms, r.max_step, );
+        assert!(r.max_step < 0.05, "crackle: {}", r.max_step);
+    }
+}
+
+#[test]
+#[ignore]
+fn sim_drift_trace() {
+    let _s = sim::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let drift: f64 = std::env::var("DRIFT").ok().and_then(|v| v.parse().ok()).unwrap_or(-0.015);
+    sim::reset();
+    sim::mic("Mic", 48_000, 1, vec![(200.0, 0.3)]).plug();
+    sim::speaker("CABLE Input", 48_000, 2, 480).drift(drift).plug();
+    let shared = Shared::new();
+    let host = AudioHost::spawn(shared.clone());
+    host.run(cfg(Some("Mic"), "CABLE Input"));
+    for t in 0..20 {
+        std::thread::sleep(Duration::from_secs(1));
+        eprintln!("{t:>2} s: underruns {} drops {} buffer {:.0}", shared.underruns.load(Ordering::Relaxed), shared.drops.load(Ordering::Relaxed), shared.buffer_ms());
+    }
+}
