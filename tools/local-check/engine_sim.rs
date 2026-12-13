@@ -395,19 +395,19 @@ fn sim_latency_matches_the_readout() {
     for kb in [true, false] {
         sim::reset();
         let onset = 96_000u64; // the tone starts 2 s in
-        sim::mic("Mic", 48_000, 1, vec![(200.0, 0.3)]).silent_for(onset).plug();
-        sim::speaker("CABLE Input", 48_000, 2, 480).plug();
+        sim::mic("Latency Mic", 48_000, 1, vec![(200.0, 0.3)]).silent_for(onset).plug();
+        sim::speaker("Latency CABLE Input", 48_000, 2, 480).plug();
         let shared = Shared::new();
         shared.keyboard_mode.store(kb, Ordering::Relaxed);
         let host = AudioHost::spawn(shared.clone());
-        host.run(cfg(Some("Mic"), "CABLE Input"));
+        host.run(cfg(Some("Latency Mic"), "Latency CABLE Input"));
         assert!(wait_until(5.0, || shared.running.load(Ordering::Relaxed)));
         std::thread::sleep(Duration::from_millis(3_000));
-        let out = sim::take_output("CABLE Input");
+        let out = sim::take_output("Latency CABLE Input");
         let first = out.iter().position(|v| v.abs() > 0.01).expect("tone never came out");
         // Output sample m is handed to the device one callback (10 ms) after its slot starts.
-        let t_out = sim::t0("CABLE Input").unwrap() + Duration::from_secs_f64(first as f64 / 48_000.0 + 0.010);
-        let t_in = sim::t0("Mic").unwrap() + Duration::from_secs_f64(onset as f64 / 48_000.0);
+        let t_out = sim::t0("Latency CABLE Input").unwrap() + Duration::from_secs_f64(first as f64 / 48_000.0 + 0.010);
+        let t_in = sim::t0("Latency Mic").unwrap() + Duration::from_secs_f64(onset as f64 / 48_000.0);
         let measured = t_out.duration_since(t_in).as_secs_f32() * 1000.0;
         let shown = crate::engine::latency_ms(kb, shared.buffer_ms());
         eprintln!("keyboard mode {kb}: measured {measured:.0} ms (+10 ms device buffer = {:.0}), window shows {shown:.0} ms", measured + 10.0);

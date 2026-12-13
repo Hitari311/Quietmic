@@ -21,6 +21,12 @@
   ~2 s: only the monitor stops, and it comes back on the next default speakers.
 - Garbage samples (NaN/inf) from a misbehaving mic driver can no longer break the noise
   suppression until restart; if the model's output ever turns invalid, it restarts itself.
+- Reconnects faster after a device hiccup (retries after 0.5 s, 1 s, 2 s, then every 3 s;
+  a re-plugged cable is back within ~0.5 s).
+- The "Added delay" readout now matches the measured delay (it left out ~20 ms of mic capture
+  and frame collection): ~121 ms with keyboard mode, ~90 ms without, at a 30 ms buffer.
+- "Copy diagnostics" explains the cable buffer size (cable callback size and lateness, mic
+  chunk size, glitch margin).
 - While reconnecting after an unplug / stalled mic, the window says "Reconnecting…" instead
   of "Stopped".
 - New test: every setting changed while talking (volume, strength, click settings, keyboard
