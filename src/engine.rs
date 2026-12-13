@@ -858,6 +858,12 @@ fn dsp_loop(
             raw.extend_from_slice(b);
             chunk.commit_all();
         }
+        // A glitching driver can deliver NaN/inf; one would poison the model's memory for good.
+        for v in raw.iter_mut() {
+            if !v.is_finite() {
+                *v = 0.0;
+            }
+        }
         rs_in.process(&raw, &mut pending);
         raw.clear();
 
@@ -895,7 +901,15 @@ fn dsp_loop(
             // Always run the model so its internal state stays warm: toggling ON is instant.
             let noisy = ArrayView2::from_shape((1, hop), model_in)?;
             let enh = ArrayViewMut2::from_shape((1, hop), &mut enhanced[..])?;
-            let lsnr = df.process(noisy, enh)?;
+            let mut lsnr = df.process(noisy, enh)?;
+            if !lsnr.is_finite() || enhanced.iter().any(|v| !v.is_finite()) {
+                // Never happens with sane input, but if the model's state ever breaks, start it
+                // fresh instead of sending noise/NaN to the call until QuietMic is restarted.
+                crate::platform::log("model produced invalid output; restarting it");
+                df = DfTract::new(DfParams::default(), &model_params(atten)).context("reloading DeepFilterNet3 model")?;
+                enhanced.iter_mut().for_each(|v| *v = 0.0);
+                lsnr = -15.0;
+            }
             // Bypass = the model's input delayed by the model's own delay, so ON/OFF line up in
             // time; switching crossfades over one 10 ms frame (no stutter on the hotkey).
             bypass_line.extend(model_in.iter().copied());
@@ -1478,7 +1492,47 @@ mod tests {
         assert!(step < limit, "jump of {step:.3} at {:.3} s (nearest change: {near})", at as f32 / 48_000.0);
     }
 
-    fn e2e(rate: usize) {
+#[test]
+    fn garbage_from_the_mic_driver_never_reaches_the_call() {
+        let _turn = heavy();
+        let shared = Shared::new();
+        let (mut in_p, in_c) = RingBuffer::<f32>::new(48_000);
+        let (out_p, mut out_c) = RingBuffer::<f32>::new(48_000);
+        let running = Arc::new(AtomicBool::new(true));
+        let worker = {
+            let (shared, running) = (shared.clone(), running.clone());
+            std::thread::spawn(move || dsp_loop(in_c, out_p, None, 48_000, 48_000, 48_000, &running, &shared))
+        };
+        while !shared.model_ready.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut out = Vec::new();
+        for k in 0..150usize {
+            for i in 0..480usize {
+                let t = (k * 480 + i) as f32 / 48_000.0;
+                let mut v = 0.3 * (2.0 * std::f32::consts::PI * 200.0 * t).sin();
+                if (50..52).contains(&k) && i % 7 == 0 {
+                    v = if i % 2 == 0 { f32::NAN } else { f32::INFINITY };
+                }
+                while in_p.push(v).is_err() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            while in_p.slots() < 48_000 {
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            while let Ok(s) = out_c.pop() {
+                out.push(s);
+            }
+        }
+        running.store(false, Ordering::Relaxed);
+        worker.join().unwrap().unwrap();
+        assert!(out.iter().all(|v| v.is_finite() && v.abs() <= 1.0), "invalid samples reached the output");
+        let tail = &out[out.len() - 9_600..];
+        assert!(tail.iter().fold(0f32, |m, v| m.max(v.abs())) > 0.2, "voice must keep coming through after the garbage");
+    }
+
+        fn e2e(rate: usize) {
         let _turn = heavy();
         let shared = Shared::new();
         let (mut in_p, in_c) = RingBuffer::<f32>::new(rate);
