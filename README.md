@@ -29,7 +29,7 @@ Real mic ──► QuietMic (DeepFilterNet3 → voice gate → volume/limiter) �
 
 | Control | What it does |
 |---|---|
-| 🎤 Mute | Sends silence to the cable (Ctrl+Alt+M) |
+| 🎤 Mute | Sends silence to the cable (Ctrl+Alt+M; via hotkey/tray a short cue confirms mute/unmute in your headphones) |
 | Noise suppression ON/OFF | Instant bypass to compare before/after (the model keeps running, so no glitch) |
 | ⌨ Keyboard & mouse mode | On by default. Removes key/mouse clicks *before* the AI hears them and stops clicks from opening your mic. Adds ~31 ms delay |
 | Click removal (dB) | How strongly detected clicks are removed (default 30) |
