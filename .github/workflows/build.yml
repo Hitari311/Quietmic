@@ -60,7 +60,7 @@ jobs:
           done
           echo "female speech files: $F"
           if [ -n "$F" ]; then export QUIETMIC_EVAL_CLEAN_F="$F"; fi
-          QUIETMIC_EVAL_WAV="$PWD/noisy.wav" cargo test --release eval -- --ignored --nocapture
+          QUIETMIC_EVAL_GH_TOKEN="${{ github.token }}" QUIETMIC_EVAL_WAV="$PWD/noisy.wav" cargo test --release eval -- --ignored --nocapture
       - name: Upload evaluation audio (listen to before/after)
         if: always()
         continue-on-error: true

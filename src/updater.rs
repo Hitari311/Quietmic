@@ -143,7 +143,10 @@ impl Updater {
                     }
                     forced = false;
                     set(&i2, Status::Checking);
-                    let result = check_and_install(mine, token.trim(), |s| set(&i2, s));
+                    let result = match std::env::current_exe() {
+                        Ok(exe) => check_and_install(mine, token.trim(), &exe, |s| set(&i2, s)),
+                        Err(e) => Err(CheckError::Other(format!("can't find own exe: {e}"))),
+                    };
                     let mut g = i2.lock().unwrap_or_else(|e| e.into_inner());
                     g.last_check = Some(Instant::now());
                     g.status = match result {
@@ -307,7 +310,7 @@ pub fn is_update(mine: &str, release_commit: &str) -> bool {
 }
 
 /// Returns Ok(Some(short id)) when an update was downloaded and swapped in.
-fn check_and_install(mine: &str, token: &str, progress: impl Fn(Status)) -> Result<Option<String>, CheckError> {
+fn check_and_install(mine: &str, token: &str, exe: &Path, progress: impl Fn(Status)) -> Result<Option<String>, CheckError> {
     let api = format!("https://api.github.com/repos/{REPO}/releases/tags/latest");
     let (code, body) = http_get(&api, token, "application/vnd.github+json")?;
     match code {
@@ -324,7 +327,6 @@ fn check_and_install(mine: &str, token: &str, progress: impl Fn(Status)) -> Resu
     let short: String = rel.commit.chars().take(7).collect();
     progress(Status::Downloading(short.clone()));
 
-    let exe = std::env::current_exe().map_err(|e| format!("can't find own exe: {e}"))?;
     let tmp = exe.with_file_name(TMP_NAME);
     let want_sha = match rel.sha_id {
         Some(id) => {
@@ -354,7 +356,7 @@ fn check_and_install(mine: &str, token: &str, progress: impl Fn(Status)) -> Resu
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
     }
-    swap_in(&exe, &tmp)?;
+    swap_in(exe, &tmp)?;
     Ok(Some(short))
 }
 
@@ -517,6 +519,37 @@ mod tests {
         // Running as the renamed old copy: restart must target the original name.
         assert_eq!(original_exe_path(&dir.join(OLD_NAME)), exe);
         assert_eq!(original_exe_path(&exe), exe);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Real end-to-end run against the published release (CI: GITHUB_TOKEN can read the private
+    /// repo): API call, redirect without the token, checksum, swap. Uses a stand-in exe.
+    #[test]
+    #[ignore]
+    fn eval_updater_live() {
+        let token = std::env::var("QUIETMIC_EVAL_GH_TOKEN").unwrap_or_default();
+        let dir = std::env::temp_dir().join(format!("qm-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("quietmic.exe");
+        std::fs::write(&exe, b"old build").unwrap();
+        let fake_old = "0000000000000000000000000000000000000000";
+        let r = check_and_install(fake_old, &token, &exe, |s| println!("updater: {}", s.text()));
+        match r {
+            Ok(Some(v)) => {
+                let data = std::fs::read(&exe).unwrap();
+                println!("updater: installed {v}, {} bytes", data.len());
+                assert_eq!(&data[..2], b"MZ");
+                assert_eq!(std::fs::read(dir.join(OLD_NAME)).unwrap(), b"old build");
+                // Same commit as the release → nothing to do.
+                let rel = http_get(&format!("https://api.github.com/repos/{REPO}/releases/tags/latest"), &token, "application/vnd.github+json").unwrap();
+                let commit = parse_release(&String::from_utf8_lossy(&rel.1)).unwrap().commit;
+                assert_eq!(check_and_install(&commit, &token, &exe, |_| {}).unwrap(), None);
+            }
+            Ok(None) => panic!("release commit isn't a commit id?"),
+            Err(CheckError::NotVisible) => println!("updater: release not visible (private repo without token) — skipped"),
+            Err(CheckError::Other(e)) => panic!("updater failed: {e}"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
