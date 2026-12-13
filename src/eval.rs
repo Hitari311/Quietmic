@@ -75,6 +75,8 @@ struct Kb {
     lf_floor: f32,
     ratio: f32,
     gate_thr: f32,
+    /// keyboard-mode look-ahead / min speech run in frames (0 = defaults)
+    la: usize,
 }
 
 /// Runs the real-time pipeline exactly like the app does (10 ms hops).
@@ -87,6 +89,9 @@ fn run(input: &[f32], kb: Option<Kb>) -> (Vec<f32>, Vec<f32>, f32, u64) {
     let mut pre = crate::dsp::PreDeclick::with_cutoff(SR as f32, kb.map(|k| k.cutoff).unwrap_or(2000.0));
     let mut recent = [-15f32; 5];
     if let Some(k) = kb {
+        if k.la > 0 {
+            guard.set_timing(k.la, k.la);
+        }
         pre.lf_floor_db = k.lf_floor;
         pre.set_detector(crate::dsp::DetParams { ratio: k.ratio, ..Default::default() }, SR as f32);
     }
@@ -123,7 +128,8 @@ fn run(input: &[f32], kb: Option<Kb>) -> (Vec<f32>, Vec<f32>, f32, u64) {
 }
 
 fn kb_delay(k: &Kb) -> usize {
-    crate::dsp::keyboard_delay(480) + if k.pre_floor > 0.0 { crate::dsp::PRE_DELAY } else { 0 }
+    let la = if k.la > 0 { k.la } else { crate::dsp::LOOKAHEAD };
+    la * 480 + crate::dsp::FIR_DELAY + if k.pre_floor > 0.0 { crate::dsp::PRE_DELAY } else { 0 }
 }
 
 fn energy(x: &[f32]) -> f64 {
@@ -290,12 +296,14 @@ fn scenario(label: &str, speech: &[f32], tag: &str, typing: Option<&[f32]>) {
         lf_floor: 0.0,
         ratio,
         gate_thr: 0.0,
+        la: 0,
     };
     let dflt = k(30.0, crate::dsp::PRE_CUTOFF, 6.0, 10.0);
     let configs = [
         ("gate only", k(0.0, 1000.0, 6.0, 10.0)),
         ("keyboard mode, sensitivity 0.5 (old default)", dflt),
         ("keyboard mode (default, sensitivity 0)", Kb { onset: 25.0, ..dflt }),
+        ("keyboard mode, 20 ms look-ahead", Kb { onset: 25.0, la: 2, ..dflt }),
     ];
     for (name, k) in configs {
         let (ref_kb, _, _, false_det) = run(speech, Some(k));
@@ -345,10 +353,11 @@ fn typing_while_silent(t: &[f32], len: usize) {
     };
     let (out_df, _, _, _) = run(&input, None);
     report("DeepFilterNet only", &out_df);
-    let k = |pre_floor: f32, onset: f32| Kb { post_duck: 0.0, onset, pre_floor, cutoff: crate::dsp::PRE_CUTOFF, only_speech: false, lf_floor: 0.0, ratio: 6.0, gate_thr: 0.0 };
+    let k = |pre_floor: f32, onset: f32| Kb { post_duck: 0.0, onset, pre_floor, cutoff: crate::dsp::PRE_CUTOFF, only_speech: false, lf_floor: 0.0, ratio: 6.0, gate_thr: 0.0, la: 0 };
     for (name, kb) in [
         ("keyboard mode: gate only", k(0.0, 10.0)),
         ("old default (gate opened at -5 dB)", Kb { gate_thr: -5.0, ..k(30.0, 10.0) }),
+        ("keyboard mode, 20 ms look-ahead", Kb { la: 2, ..k(30.0, 25.0) }),
         ("keyboard mode (default)", k(30.0, 10.0)),
         ("keyboard mode: gate + crisp declick", k(30.0, 25.0)),
     ] {

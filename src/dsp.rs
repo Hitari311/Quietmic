@@ -413,6 +413,9 @@ pub struct ClickGuard {
     spare: Vec<f32>,
     pub clicks_removed: u64,
     pub clicks_detected: u64,
+    /// Look-ahead in frames (default `LOOKAHEAD`) and frames of sustained speech needed to open.
+    lookahead: usize,
+    min_run: usize,
 }
 
 pub const LOOKAHEAD: usize = 3;
@@ -462,19 +465,29 @@ impl ClickGuard {
             spare: vec![0.0; hop],
             clicks_removed: 0,
             clicks_detected: 0,
+            lookahead: LOOKAHEAD,
+            min_run: MIN_RUN,
         };
         g.reset();
         g
     }
 
+    /// Evaluation: try a different look-ahead / minimum speech run (frames).
+    #[cfg(test)]
+    pub fn set_timing(&mut self, lookahead: usize, min_run: usize) {
+        self.lookahead = lookahead;
+        self.min_run = min_run;
+        self.reset();
+    }
+
     pub fn reset(&mut self) {
         self.audio.clear();
         self.lsnrs.clear();
-        for _ in 0..LOOKAHEAD {
+        for _ in 0..self.lookahead {
             self.audio.push_back(vec![0.0; self.hop]);
             self.lsnrs.push_back(-15.0);
         }
-        self.out_pos = -((LOOKAHEAD * self.hop) as i64);
+        self.out_pos = -((self.lookahead * self.hop) as i64);
         self.det.pos = 0;
         self.det.pending = None;
         self.clicks.clear();
@@ -512,7 +525,8 @@ impl ClickGuard {
 
         // 3) gate decision for the oldest frame using all look-ahead frames
         let speechy: Vec<bool> = self.lsnrs.iter().map(|&l| l > thresh_db).collect();
-        let sustained = (0..=speechy.len().saturating_sub(MIN_RUN)).any(|j| speechy[j..j + MIN_RUN].iter().all(|&b| b));
+        let m = self.min_run;
+        let sustained = (0..=speechy.len().saturating_sub(m)).any(|j| speechy[j..j + m].iter().all(|&b| b));
         // Hysteresis: once open, faint voice (6 dB below the opening threshold) keeps it open, so
         // soft syllables and trailing words are never chopped mid-sentence.
         let sustaining = self.hold > 0 && self.lsnrs.iter().take(2).any(|&l| l > thresh_db - 6.0);
