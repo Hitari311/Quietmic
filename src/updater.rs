@@ -367,16 +367,30 @@ fn swap_in(exe: &Path, tmp: &Path) -> Result<(), String> {
     if let Some(name) = exe.file_name().and_then(|n| n.to_str()) {
         let _ = std::fs::write(exe.with_file_name(NAME_FILE), name);
     }
-    std::fs::rename(exe, &old).map_err(|e| {
+    rename_retry(exe, &old).map_err(|e| {
         let _ = std::fs::remove_file(tmp);
         format!("can't replace quietmic.exe in its folder ({e}). Move quietmic.exe to a folder you own, like Documents.")
     })?;
-    if let Err(e) = std::fs::rename(tmp, exe) {
+    if let Err(e) = rename_retry(tmp, exe) {
         let _ = std::fs::rename(&old, exe); // put the working version back
         let _ = std::fs::remove_file(tmp);
         return Err(format!("couldn't install the update: {e}"));
     }
     Ok(())
+}
+
+/// Antivirus scanners briefly lock a freshly written exe; try for a few seconds.
+fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last = None;
+    for i in 0..8 {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(e),
+            Err(e) => last = Some(e),
+        }
+        std::thread::sleep(Duration::from_millis(250 * (i + 1)));
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("rename failed")))
 }
 
 pub fn parse_sha_file(text: &str) -> Option<String> {
@@ -550,6 +564,32 @@ mod tests {
             Err(CheckError::NotVisible) => println!("updater: release not visible (private repo without token) — skipped"),
             Err(CheckError::Other(e)) => panic!("updater failed: {e}"),
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows must let us rename an exe while it is running (that's how the update is swapped
+    /// in under the running app). Checked with a copy of ping.exe that keeps running.
+    #[cfg(windows)]
+    #[test]
+    fn swap_while_exe_is_running() {
+        let dir = std::env::temp_dir().join(format!("qm-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("quietmic.exe");
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+        std::fs::copy(PathBuf::from(root).join("System32").join("PING.EXE"), &exe).unwrap();
+        let mut child = std::process::Command::new(&exe)
+            .args(["-n", "4", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let tmp = dir.join(TMP_NAME);
+        std::fs::write(&tmp, b"new").unwrap();
+        swap_in(&exe, &tmp).expect("running exe could not be swapped");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new");
+        assert!(child.try_wait().unwrap().is_none(), "the old copy keeps running");
+        let _ = child.wait();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
