@@ -1314,6 +1314,34 @@ mod tests {
         assert_eq!(shared.out_cb_max.load(Ordering::Relaxed), 0);
     }
 
+    /// The background host must never crash, report failures, keep retrying, and stop cleanly —
+    /// whatever devices the machine has (CI machines usually have none).
+    #[test]
+    fn audio_host_start_retry_stop() {
+        let _turn = heavy();
+        let shared = Shared::new();
+        let host = AudioHost::spawn(shared.clone());
+        host.run(RunConfig { input: Some("No Such Mic".into()), output: Some("No Such Cable".into()), monitor: None });
+        let t0 = Instant::now();
+        loop {
+            let err = shared.error();
+            if err.is_some() && shared.retrying.load(Ordering::Relaxed) {
+                assert!(err.unwrap().contains("not connected") || shared.status().contains("Waiting"));
+                break;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(10), "host never reported the missing device");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!shared.running.load(Ordering::Relaxed));
+        host.stop();
+        let t0 = Instant::now();
+        while shared.retrying.load(Ordering::Relaxed) || shared.error().is_some() {
+            assert!(t0.elapsed() < Duration::from_secs(5), "stop did not stop retrying");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(shared.status(), "Stopped");
+    }
+
     /// Real-time simulation of the "robotic voice on Telegram" case: a virtual cable that asks for
     /// audio in big 2048-sample (43 ms) chunks. With a fixed 30 ms buffer that starves on every
     /// request; the adaptive buffer must settle and then stay glitch-free.
