@@ -13,6 +13,12 @@
   of hard-switching to the louder channel (which could click on stereo mics such as a QuadCast
   in stereo mode). Dead or hiss-only channels are still left out, and a phase-inverted second
   channel can never cancel the voice.
+- The cable buffer now sizes itself *before* a glitch happens: it also covers mics that deliver
+  audio in big chunks (Bluetooth headsets: 60 ms at a time → 105 ms buffer instead of 4
+  glitches while learning) and a cable whose callbacks come late and then catch up (a busy
+  Windows audio engine — the robotic-voice case). Normal mics and cables stay at 30 ms.
+- While reconnecting after an unplug / stalled mic, the window says "Reconnecting…" instead
+  of "Stopped".
 - New test: every setting changed while talking (volume, strength, click settings, keyboard
   mode, voice gate, threshold, suppression on/off) must stay click-free.
 
@@ -25,7 +31,10 @@
   only when audio code changed, tests compile without link-time optimization, and dependency
   versions are pinned (Cargo.lock) after the first passing build.
 - `tools/local-check/run.sh`: compiles and tests the audio engine, DSP and updater with plain
-  `rustc` (stand-ins for the audio devices and the neural net), for when CI can't run.
+  `rustc`, for when CI can't run. It includes a device simulator (fake mics and cables on real
+  time threads): unplug/replug, Windows default-mic change, silently stalled mic, cable missing
+  at login, clock drift, late/bursty cable callbacks, Bluetooth-style chunky mics, 8–96 kHz
+  and every sample format. All pass with zero glitches after the first second.
 
 ## 0.3.0
 

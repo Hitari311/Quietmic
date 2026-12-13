@@ -136,6 +136,8 @@ pub mod sim {
         pub fn format(mut self, f: SampleFormat) -> Self { self.format = f; self }
         pub fn drift(mut self, d: f64) -> Self { self.drift = d; self }
         pub fn jitter(mut self, ms: u64) -> Self { self.jitter = Duration::from_millis(ms); self }
+        /// Frames per callback (e.g. a Bluetooth mic delivering 60 ms at a time).
+        pub fn frames(mut self, n: usize) -> Self { self.frames = n; self }
         pub fn plug(self) -> Self {
             let name = self.name.clone();
             let d = self.clone();

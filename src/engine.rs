@@ -123,6 +123,12 @@ pub struct Shared {
     buffer_ms: AtomicU32,
     /// Largest request the cable's audio callback has made (samples).
     out_cb_max: AtomicU32,
+    /// Largest chunk the mic has delivered at once (frames at the mic's rate). Bluetooth mics
+    /// deliver 30–60 ms at a time; the cable buffer must cover the wait between chunks.
+    in_cb_max: AtomicU32,
+    /// Longest time between two cable callbacks (µs). A busy Windows audio engine sometimes calls
+    /// late and then catches up; the buffer covers that lateness before it causes a glitch.
+    out_gap_max: AtomicU32,
     /// Counts mic callbacks (the host's watchdog notices if the mic silently stops, e.g.
     /// after sleep/resume or a USB hiccup).
     pub mic_callbacks: AtomicU64,
@@ -168,6 +174,8 @@ impl Shared {
             drops: AtomicU64::new(0),
             buffer_ms: AtomicU32::new(0),
             out_cb_max: AtomicU32::new(0),
+            in_cb_max: AtomicU32::new(0),
+            out_gap_max: AtomicU32::new(0),
             mic_callbacks: AtomicU64::new(0),
             reprime: AtomicBool::new(false),
             clipped_frames: AtomicU64::new(0),
@@ -376,6 +384,8 @@ impl Engine {
         shared.device_error.store(false, Ordering::Relaxed);
         shared.reset_meters();
         shared.out_cb_max.store(0, Ordering::Relaxed);
+        shared.in_cb_max.store(0, Ordering::Relaxed);
+        shared.out_gap_max.store(0, Ordering::Relaxed);
 
         let in_dev = find_device(true, input).context("opening microphone")?;
         let out = open_out(output).context("opening output device")?;
@@ -567,6 +577,7 @@ where
                     break; // DSP thread stalled; drop rather than block the audio thread
                 }
             }
+            alive.in_cb_max.fetch_max((data.len() / ch) as u32, Ordering::Relaxed);
             dsp.unpark(); // wake the DSP thread immediately (no 15 ms Windows sleep granularity)
             alive.mic_callbacks.fetch_add(1, Ordering::Relaxed);
         },
@@ -589,11 +600,12 @@ pub(crate) struct OutputState {
     xf: [f32; 128],
     xf_len: usize,
     xf_pos: usize,
+    last_cb: Option<Instant>,
 }
 
 impl Default for OutputState {
     fn default() -> Self {
-        Self { primed: false, fade_in: 0, xf: [0.0; 128], xf_len: 0, xf_pos: 0 }
+        Self { primed: false, fade_in: 0, xf: [0.0; 128], xf_len: 0, xf_pos: 0, last_cb: None }
     }
 }
 
@@ -608,6 +620,12 @@ impl OutputState {
         let mut stop_now = false;
         if main {
             shared.out_cb_max.fetch_max(needed as u32, Ordering::Relaxed);
+            let now = Instant::now();
+            if let Some(t) = self.last_cb {
+                let us = now.duration_since(t).as_micros().min(u32::MAX as u128) as u32;
+                shared.out_gap_max.fetch_max(us, Ordering::Relaxed);
+            }
+            self.last_cb = Some(now);
             if shared.reprime.swap(false, Ordering::Relaxed) && self.primed {
                 stop_now = true;
             }
@@ -788,6 +806,8 @@ fn dsp_loop(
     // oversized request doesn't keep the delay high forever.
     let mut cb_windows: std::collections::VecDeque<u32> = std::collections::VecDeque::with_capacity(7);
     let mut cb_window_start = Instant::now();
+    let mut in_windows: std::collections::VecDeque<u32> = std::collections::VecDeque::with_capacity(7);
+    let mut gap_windows: std::collections::VecDeque<u32> = std::collections::VecDeque::with_capacity(7);
     // Ring capacities as created in Engine::start (1 s each).
     let out_cap = out_rate as usize;
     let mon_cap = mon_rate as usize;
@@ -962,6 +982,14 @@ fn dsp_loop(
         // --- adaptive buffer target
         if cb_window_start.elapsed() >= Duration::from_secs(5) {
             cb_windows.push_back(shared.out_cb_max.swap(0, Ordering::Relaxed));
+            in_windows.push_back(shared.in_cb_max.swap(0, Ordering::Relaxed));
+            if in_windows.len() > 6 {
+                in_windows.pop_front();
+            }
+            gap_windows.push_back(shared.out_gap_max.swap(0, Ordering::Relaxed));
+            if gap_windows.len() > 6 {
+                gap_windows.pop_front();
+            }
             if cb_windows.len() > 6 {
                 cb_windows.pop_front();
             }
@@ -969,6 +997,11 @@ fn dsp_loop(
         }
         let cb_samples = cb_windows.iter().copied().chain([shared.out_cb_max.load(Ordering::Relaxed)]).max().unwrap_or(0);
         let cb_ms = cb_samples as f64 * 1000.0 / out_rate as f64;
+        let in_samples = in_windows.iter().copied().chain([shared.in_cb_max.load(Ordering::Relaxed)]).max().unwrap_or(0);
+        let in_ms = in_samples as f64 * 1000.0 / in_rate as f64;
+        let gap_us = gap_windows.iter().copied().chain([shared.out_gap_max.load(Ordering::Relaxed)]).max().unwrap_or(0);
+        // Lateness beyond normal scheduling noise (3 ms), capped (a sleep/resume isn't jitter).
+        let late_ms = (gap_us as f64 / 1000.0 - cb_ms - 3.0).clamp(0.0, 100.0);
         let u = shared.underruns.load(Ordering::Relaxed);
         if u > seen_underruns {
             seen_underruns = u;
@@ -978,7 +1011,10 @@ fn dsp_loop(
             extra_ms = (extra_ms - 5.0).max(0.0);
             calm_since = Instant::now();
         }
-        let target = TARGET_QUEUE_MS.max(cb_ms * 1.5 + 10.0) + extra_ms;
+        // Also cover the gap between the mic's chunks (normal mics: 10 ms, Bluetooth: up to 60).
+        // (Offline simulation: a 60 ms-chunk Bluetooth mic needs ~105 ms; normal mics stay at 30.)
+        let in_need = in_ms + cb_ms + 10.0 + (in_ms - 10.0).max(0.0) * 0.5;
+        let target = TARGET_QUEUE_MS.max(cb_ms * 1.5 + 10.0 + late_ms).max(in_need) + extra_ms;
         if (target - last_target).abs() >= 1.0 {
             if target > last_target + 10.0 && u == seen_underruns && extra_ms == 0.0 {
                 // Size-driven jump (not a glitch): fill up right away with one short pause.
@@ -986,7 +1022,7 @@ fn dsp_loop(
             }
             if target > last_target + 4.0 {
                 crate::platform::log(&format!(
-                    "cable buffer → {target:.0} ms (device asks for {cb_ms:.0} ms at a time; +{extra_ms:.0} ms after glitches)"
+                    "cable buffer → {target:.0} ms (cable asks for {cb_ms:.0} ms at a time, mic delivers {in_ms:.0} ms at a time, cable up to {late_ms:.0} ms late; +{extra_ms:.0} ms after glitches)"
                 ));
             }
             drift_out.set_target(target, out_rate);

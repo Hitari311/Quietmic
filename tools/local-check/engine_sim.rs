@@ -195,7 +195,57 @@ fn sim_handles_a_jittery_bursty_cable() {
     let r = report(&settle("CABLE Input", 8.0), 48_000.0);
     let u = shared.underruns.load(Ordering::Relaxed) - u0;
     eprintln!("jitter: gaps {} step {:.4}, underruns {u} after settling (+{u0} while learning), buffer {:.0} ms", r.gaps, r.max_step, shared.buffer_ms());
-    assert_eq!(u, 0, "glitches after the buffer adapted");
+    assert_eq!(u + u0, 0, "the buffer must learn the lateness before it causes a glitch");
     assert_eq!(r.gaps, 0);
     assert!(r.max_step < 0.03, "{}", r.max_step);
+}
+
+fn run_case(mic: sim::Dev, cable: sim::Dev, settle_s: u64, measure_s: f32) -> (Report, u64, u64, f32) {
+    sim::reset();
+    let (mic_name, cable_name) = (mic.name.clone(), cable.name.clone());
+    mic.plug();
+    cable.plug();
+    let shared = Shared::new();
+    let host = AudioHost::spawn(shared.clone());
+    host.run(cfg(Some(&mic_name), &cable_name));
+    assert!(wait_until(5.0, || shared.running.load(Ordering::Relaxed)), "never started: {}", shared.status());
+    std::thread::sleep(Duration::from_secs(settle_s));
+    let u0 = shared.underruns.load(Ordering::Relaxed);
+    let r = report(&settle(&cable_name, measure_s), 48_000.0);
+    let u = shared.underruns.load(Ordering::Relaxed) - u0;
+    let b = shared.buffer_ms();
+    drop(host);
+    (r, u, u0, b)
+}
+
+#[test]
+fn sim_bluetooth_mic_delivering_big_chunks() {
+    let _s = sim::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // A Bluetooth headset mic: 16 kHz, 60 ms per callback.
+    let (r, u, u0, b) = run_case(
+        sim::mic("Headset", 16_000, 1, vec![(200.0, 0.3)]).frames(960),
+        sim::speaker("CABLE Input", 48_000, 2, 480),
+        4,
+        6.0,
+    );
+    eprintln!("bluetooth: gaps {} step {:.4}, underruns {u} after settling (+{u0} while learning), buffer {b:.0} ms", r.gaps, r.max_step);
+    assert_eq!(u + u0, 0, "the buffer must size itself for the mic's chunks before any glitch");
+    assert_eq!(r.gaps, 0);
+}
+
+#[test]
+fn sim_odd_formats_and_rates() {
+    let _s = sim::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for (rate, fmt) in [(8_000, cpal::SampleFormat::U8), (22_050, cpal::SampleFormat::I32), (96_000, cpal::SampleFormat::F64)] {
+        let (r, u, u0, b) = run_case(
+            sim::mic("Mic", rate, 1, vec![(200.0, 0.3)]).format(fmt),
+            sim::speaker("CABLE Input", 44_100, 2, 441).format(cpal::SampleFormat::I16),
+            2,
+            3.0,
+        );
+        eprintln!("{rate} Hz {fmt:?} → 44.1k I16: gaps {} step {:.4} peak {:.3}, underruns {u} (+{u0}), buffer {b:.0} ms", r.gaps, r.max_step, r.peak);
+        assert_eq!(u, 0);
+        assert_eq!(r.gaps, 0);
+        assert!(r.peak > 0.25 && r.peak < 0.33, "level {}", r.peak);
+    }
 }
