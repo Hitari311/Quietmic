@@ -1292,11 +1292,15 @@ fn host_loop(rx: std::sync::mpsc::Receiver<HostCmd>, shared: Arc<Shared>) {
     let mut last_load_log: Option<Instant> = None;
 
     let last_fail: std::cell::RefCell<String> = std::cell::RefCell::new(String::new());
+    // Failed starts in a row: retry quickly at first (a USB mic re-appears within a second or
+    // two after a hiccup), then every 3 s.
+    let fails: std::cell::Cell<u32> = std::cell::Cell::new(0);
     let try_start = |cfg: &RunConfig, engine: &mut Option<Engine>, retry_at: &mut Option<Instant>| {
         *engine = None;
         match Engine::start(cfg.input.as_deref(), cfg.output.as_deref(), cfg.monitor.as_deref(), shared.clone()) {
             Ok(e) => {
                 last_fail.borrow_mut().clear();
+                fails.set(0);
                 crate::platform::log(&format!("started: {}", e.info.replace('\n', " | ")));
                 if let Ok(mut g) = shared.info.lock() {
                     *g = e.info.clone();
@@ -1306,15 +1310,18 @@ fn host_loop(rx: std::sync::mpsc::Receiver<HostCmd>, shared: Arc<Shared>) {
                 *retry_at = None;
             }
             Err(e) => {
-                // Retries happen every 3 s; only log when the reason changes.
+                // Only log when the reason changes.
                 let msg = format!("{e:#}");
                 if *last_fail.borrow() != msg {
-                    crate::platform::log(&format!("start failed (retrying every 3 s): {msg}"));
+                    crate::platform::log(&format!("start failed (retrying): {msg}"));
                     *last_fail.borrow_mut() = msg;
                 }
                 shared.set_error(Some(format!("{e:#}")));
                 shared.set_status("Waiting for device…");
-                *retry_at = Some(Instant::now() + Duration::from_secs(3));
+                let n = fails.get();
+                fails.set(n + 1);
+                let wait = [0.5, 1.0, 2.0].get(n as usize).copied().unwrap_or(3.0);
+                *retry_at = Some(Instant::now() + Duration::from_secs_f32(wait));
             }
         }
     };
@@ -1386,7 +1393,7 @@ fn host_loop(rx: std::sync::mpsc::Receiver<HostCmd>, shared: Arc<Shared>) {
                 engine = None; // (its DSP thread says "Stopped" on the way out)
                 shared.set_status("Reconnecting…");
                 shared.set_error(Some(format!("{st} — reconnecting…")));
-                retry_at = Some(Instant::now() + Duration::from_secs(2));
+                retry_at = Some(Instant::now() + Duration::from_millis(500));
             }
             if engine.is_none() && retry_at.map_or(false, |t| Instant::now() >= t) {
                 let c = c.clone();
