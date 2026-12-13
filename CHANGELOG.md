@@ -17,6 +17,10 @@
   audio in big chunks (Bluetooth headsets: 60 ms at a time → 105 ms buffer instead of 4
   glitches while learning) and a cable whose callbacks come late and then catch up (a busy
   Windows audio engine — the robotic-voice case). Normal mics and cables stay at 30 ms.
+- Unplugging the headphones used for "hear yourself" no longer cuts your voice in the call for
+  ~2 s: only the monitor stops, and it comes back on the next default speakers.
+- Garbage samples (NaN/inf) from a misbehaving mic driver can no longer break the noise
+  suppression until restart; if the model's output ever turns invalid, it restarts itself.
 - While reconnecting after an unplug / stalled mic, the window says "Reconnecting…" instead
   of "Stopped".
 - New test: every setting changed while talking (volume, strength, click settings, keyboard

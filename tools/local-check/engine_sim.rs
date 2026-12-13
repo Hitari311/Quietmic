@@ -264,8 +264,14 @@ fn sim_headphone_monitor_unplug_keeps_the_cable_going() {
     std::thread::sleep(Duration::from_millis(800));
     let mon = report(&settle("Headphones", 1.0), 48_000.0);
     assert!(mon.peak > 0.25, "monitor silent ({})", mon.peak);
-    sim::speaker("Speakers", 48_000, 2, 480).plug();
-    sim::unplug("Headphones"); // Windows falls back to the speakers
+    let _ = sim::take_output("CABLE Input");
+    sim::unplug("Headphones");
+    // For a while there are no speakers at all: the voice must keep flowing to the cable.
+    std::thread::sleep(Duration::from_secs(3));
+    let during = report(&sim::take_output("CABLE Input"), 48_000.0);
+    eprintln!("headphones gone: cable gaps {} peak {:.3}", during.gaps, during.peak);
+    assert_eq!(during.gaps, 0, "losing the headphone monitor interrupted the voice");
+    sim::speaker("Speakers", 48_000, 2, 480).plug(); // then Windows switches to the speakers
     sim::set_default("Speakers", false);
     let mut x = Vec::new();
     let back = wait_until(8.0, || {

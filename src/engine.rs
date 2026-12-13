@@ -140,6 +140,9 @@ pub struct Shared {
     pub model_ready: AtomicBool,
     /// Set by audio error callbacks (device unplugged, format changed...). GUI restarts the engine.
     pub device_error: AtomicBool,
+    /// The headphone monitor's device failed (e.g. unplugged). Only the monitor is dropped:
+    /// the voice keeps flowing to the cable.
+    pub monitor_lost: AtomicBool,
     pub status: Mutex<String>,
     /// True while an engine is running (set by the audio host thread).
     pub running: AtomicBool,
@@ -181,6 +184,7 @@ impl Shared {
             clipped_frames: AtomicU64::new(0),
             model_ready: AtomicBool::new(false),
             device_error: AtomicBool::new(false),
+            monitor_lost: AtomicBool::new(false),
             status: Mutex::new(String::from("Stopped")),
             running: AtomicBool::new(false),
             retrying: AtomicBool::new(false),
@@ -382,6 +386,7 @@ impl Engine {
         shared: Arc<Shared>,
     ) -> Result<Self> {
         shared.device_error.store(false, Ordering::Relaxed);
+        shared.monitor_lost.store(false, Ordering::Relaxed);
         shared.reset_meters();
         shared.out_cb_max.store(0, Ordering::Relaxed);
         shared.in_cb_max.store(0, Ordering::Relaxed);
@@ -527,6 +532,13 @@ impl Engine {
     }
 
     /// False once the DSP thread has exited (model failed to load, etc.).
+    /// Stop the headphone monitor only (its device went away). Forgetting its name makes
+    /// `default_changed` reattach it as soon as Windows has default speakers again.
+    pub fn drop_monitor(&mut self) {
+        self._mon_stream = None;
+        self.mon_name = None;
+    }
+
     pub fn is_alive(&self) -> bool {
         self.worker.as_ref().map(|w| !w.is_finished()).unwrap_or(false)
     }
@@ -750,8 +762,12 @@ where
             }
         },
         move |e| {
-            err_shared.set_status(format!("Output error: {e}"));
-            err_shared.device_error.store(true, Ordering::Relaxed);
+            if main {
+                err_shared.set_status(format!("Output error: {e}"));
+                err_shared.device_error.store(true, Ordering::Relaxed);
+            } else {
+                err_shared.monitor_lost.store(true, Ordering::Relaxed);
+            }
         },
         None,
     )?;
@@ -1324,6 +1340,12 @@ fn host_loop(rx: std::sync::mpsc::Receiver<HostCmd>, shared: Arc<Shared>) {
                 crate::platform::log("Windows default device changed: switching");
                 let c = c.clone();
                 try_start(&c, &mut engine, &mut retry_at);
+            }
+            if shared.monitor_lost.swap(false, Ordering::Relaxed) {
+                if let Some(e) = engine.as_mut() {
+                    crate::platform::log("headphone monitor device failed; voice keeps going to the cable");
+                    e.drop_monitor();
+                }
             }
             // Watchdog: the mic silently stopped (no callbacks for 3 s) → reconnect.
             let mut dead = dead;
