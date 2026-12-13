@@ -469,10 +469,16 @@ fn sim_chaos() {
     let mk_mic = |name: &str, r: u32| sim::mic(name, [48_000, 44_100, 16_000][r as usize % 3], 1 + (r % 2) as u16, vec![(200.0, 0.3), (200.0, 0.3)]).frames([480, 441, 960][r as usize % 3]);
     mk_mic("Mic A", 0).plug();
     mk_mic("Mic B", 1).plug();
+    let mon = std::env::var("MON").is_ok();
+    if mon {
+        sim::speaker("Speakers", 44_100, 2, 441).plug();
+        sim::set_default("Speakers", false);
+    }
     sim::speaker("CABLE Input", 48_000, 2, 480).jitter(5).plug();
+    let run_cfg = move || RunConfig { input: None, output: Some("CABLE Input".into()), monitor: if mon { Some(String::new()) } else { None } };
     let shared = Shared::new();
     let host = AudioHost::spawn(shared.clone());
-    host.run(cfg(None, "CABLE Input"));
+    host.run(run_cfg());
     let t0 = Instant::now();
     let mut n = 0;
     while t0.elapsed() < Duration::from_secs(std::env::var("CHAOS_S").ok().and_then(|v| v.parse().ok()).unwrap_or(60)) {
@@ -486,7 +492,8 @@ fn sim_chaos() {
             5 => shared.keyboard_mode.store(rnd(2) == 0, Ordering::Relaxed),
             6 => shared.set_volume(0.5 + rnd(3) as f32 * 0.5),
             7 => shared.enabled.store(rnd(4) != 0, Ordering::Relaxed),
-            8 => { host.stop(); std::thread::sleep(Duration::from_millis(rnd(300) as u64)); host.run(cfg(None, "CABLE Input")); }
+            8 => { host.stop(); std::thread::sleep(Duration::from_millis(rnd(300) as u64)); host.run(run_cfg()); }
+            9 if mon => { sim::unplug("Speakers"); std::thread::sleep(Duration::from_millis(rnd(2000) as u64)); sim::speaker("Speakers", 44_100, 2, 441).plug(); sim::set_default("Speakers", false); }
             _ => {}
         }
         n += 1;
@@ -498,6 +505,10 @@ fn sim_chaos() {
         sim::stall(m, false);
     }
     sim::set_default("Mic A", true);
+    if mon && !sim::names(false).iter().any(|x| x == "Speakers") {
+        sim::speaker("Speakers", 44_100, 2, 441).plug();
+        sim::set_default("Speakers", false);
+    }
     shared.set_volume(1.0);
     shared.enabled.store(true, Ordering::Relaxed);
     let ok = wait_until(15.0, || shared.running.load(Ordering::Relaxed));
