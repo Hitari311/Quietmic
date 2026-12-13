@@ -58,6 +58,9 @@ errors, reconnects, audio glitches, crashes; "Open log folder" under Startup & r
 when reporting a problem.
 
 Launching QuietMic while it's already running (e.g. hidden in the tray) brings the window back.
+**Updating:** just run the new `quietmic.exe`. If a different build is running, it hands over
+(the old one quits, the new one starts). This works from 0.2.0 on; when coming from an older build,
+quit the old one from the tray first.
 The window remembers its size, position and which sections were open. On the very first launch the
 setup help opens by itself.
 
