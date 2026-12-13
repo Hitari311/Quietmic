@@ -206,6 +206,12 @@ impl App {
             hotkeys: None,
         };
         app.push_settings();
+        // Keep "start with Windows" pointing at this exe even if it was moved or replaced.
+        if app.s.run_at_login {
+            if let Err(e) = platform::set_run_at_login(true) {
+                platform::log(&format!("couldn't refresh start-with-Windows entry: {e}"));
+            }
+        }
         #[cfg(windows)]
         {
             app.tray = tray::Tray::new(ctx.clone(), app.shared.clone());
