@@ -156,6 +156,8 @@ struct App {
     _lock: Option<platform::InstanceLock>,
     /// Voice-test playback (dropping it stops playback).
     player: Option<engine::ClipPlayer>,
+    /// True on the very first launch (no settings file yet): open the setup help.
+    first_run: bool,
     /// Result of analysing the last voice test (None until one is recorded).
     test_result: Option<Option<analysis::Analysis>>,
     clip_seen: u64,
@@ -168,6 +170,7 @@ struct App {
 
 impl App {
     fn new(ctx: &egui::Context, start_minimized: bool, lock: Option<platform::InstanceLock>) -> Self {
+        let first_run = settings_path().map_or(false, |p| !p.exists());
         let s = load_settings();
         let shared = Shared::new();
         let mut app = Self {
@@ -186,6 +189,7 @@ impl App {
             _lock: lock,
             player: None,
             test_result: None,
+            first_run,
             clip_seen: 0,
             clip_warn_until: None,
             #[cfg(windows)]
@@ -574,7 +578,7 @@ impl eframe::App for App {
                     }
                 }
 
-                ui.collapsing("❓ Setup for Discord / Telegram", |ui| {
+                egui::CollapsingHeader::new("❓ Setup for Discord / Telegram").default_open(self.first_run).show(ui, |ui| {
                     ui.label("1. Here: Send to = \"CABLE Input (VB-Audio Virtual Cable)\", then Start.");
                     ui.label("2. Discord → Settings → Voice & Video:");
                     ui.label("     Input device = \"CABLE Output\"   ·   Noise Suppression = None");
