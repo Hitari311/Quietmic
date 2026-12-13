@@ -20,21 +20,22 @@ fn wait_until(secs: f32, mut f: impl FnMut() -> bool) -> bool {
     false
 }
 
-struct Report { gaps: usize, max_step: f32, peak: f32, crossings_per_s: f32 }
+struct Report { gaps: usize, max_step: f32, peak: f32, crossings_per_s: f32, longest_gap_ms: f32 }
 
 /// Looks at played audio: silent runs > 2 ms (dropouts), biggest sample-to-sample jump, level,
 /// and the tone's frequency (zero crossings / 2).
 fn report(x: &[f32], rate: f32) -> Report {
     let mut gaps = 0;
     let mut run = 0;
+    let mut longest = 0;
     for &v in x {
-        if v.abs() < 1e-4 { run += 1; } else { if run > (rate / 500.0) as usize { gaps += 1; } run = 0; }
+        if v.abs() < 1e-4 { run += 1; longest = longest.max(run); } else { if run > (rate / 500.0) as usize { gaps += 1; } run = 0; }
     }
     if run > (rate / 500.0) as usize { gaps += 1; }
     let max_step = x.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0f32, f32::max);
     let peak = x.iter().fold(0f32, |m, v| m.max(v.abs()));
     let zc = x.windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count();
-    Report { gaps, max_step, peak, crossings_per_s: zc as f32 / (x.len() as f32 / rate) / 2.0 }
+    Report { gaps, max_step, peak, crossings_per_s: zc as f32 / (x.len() as f32 / rate) / 2.0, longest_gap_ms: longest as f32 * 1000.0 / rate }
 }
 
 fn settle(name: &str, secs: f32) -> Vec<f32> {
@@ -132,7 +133,7 @@ fn sim_follows_the_windows_default_mic() {
         x.extend(sim::take_output("CABLE Input"));
         x.len() > 4_800 && (report(&x[x.len() - 4_800..], 48_000.0).crossings_per_s - 330.0).abs() < 10.0
     });
-    eprintln!("default mic change followed after {:.1} s", t.elapsed().as_secs_f32());
+    eprintln!("default mic change followed after {:.1} s; longest silence in the cable {:.0} ms", t.elapsed().as_secs_f32(), report(&x, 48_000.0).longest_gap_ms);
     assert!(switched, "kept using the old default mic");
 }
 
