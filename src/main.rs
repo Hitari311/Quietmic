@@ -969,6 +969,8 @@ mod settings_tests {
         assert_eq!(s.gate_thresh_db, 0.0);
         assert_eq!(s.click_sensitivity, 0.0);
         assert!(s.close_to_tray, "fields missing from old files get their defaults");
+        assert!(s.auto_update, "updating from 0.2 turns auto-update on");
+        assert!(s.github_token.is_empty());
     }
 
     #[test]
