@@ -170,6 +170,8 @@ pub fn log(msg: &str) {
 pub fn install_panic_log() {
     std::panic::set_hook(Box::new(|info| {
         log(&format!("PANIC: {info}"));
+        // A freshly auto-installed version that crashes puts the previous one back.
+        crate::updater::rollback_if_fresh_update("crash");
     }));
 }
 

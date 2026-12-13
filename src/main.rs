@@ -938,11 +938,16 @@ fn main() -> eframe::Result<()> {
             })),
         ..Default::default()
     };
-    eframe::run_native(
+    let r = eframe::run_native(
         "QuietMic",
         options,
         Box::new(move |cc| Box::new(App::new(&cc.egui_ctx, minimized, Some(lock)))),
-    )
+    );
+    if let Err(e) = &r {
+        platform::log(&format!("window failed: {e}"));
+        updater::rollback_if_fresh_update("window failed to open");
+    }
+    r
 }
 
 #[cfg(test)]

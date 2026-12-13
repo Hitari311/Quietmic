@@ -265,6 +265,10 @@ fn original_exe_path(exe: &Path) -> PathBuf {
 }
 
 const OLD_NAME: &str = "quietmic.old.exe";
+/// A just-installed version that crashed on start (kept for inspection, deleted later).
+const BAD_NAME: &str = "quietmic.bad.exe";
+/// In the settings folder: commit id of a release that crashed here and must not be installed again.
+const SKIP_FILE: &str = "update-skip.txt";
 const TMP_NAME: &str = "quietmic.update.tmp";
 /// Remembers the exe's own file name (it may be e.g. "quietmic (1).exe") for the restart.
 const NAME_FILE: &str = "quietmic.update.name";
@@ -286,6 +290,7 @@ fn cleanup_leftovers() {
         let tmp = exe.with_file_name(TMP_NAME);
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(exe.with_file_name(NAME_FILE));
+        let _ = std::fs::remove_file(exe.with_file_name(BAD_NAME));
         if !old.exists() || std::fs::remove_file(&old).is_ok() {
             return;
         }
@@ -350,6 +355,10 @@ fn check_and_install(mine: &str, token: &str, exe: &Path, progress: impl Fn(Stat
     if !is_update(mine, &rel.commit) {
         return Ok(None);
     }
+    if skipped_commit().is_some_and(|c| c.eq_ignore_ascii_case(rel.commit.trim())) {
+        log("update: the latest release crashed here before and was rolled back; waiting for a newer one");
+        return Ok(None);
+    }
     let short: String = rel.commit.chars().take(7).collect();
     progress(Status::Downloading(short.clone()));
 
@@ -389,6 +398,64 @@ fn check_and_install(mine: &str, token: &str, exe: &Path, progress: impl Fn(Stat
         .map(|(_, b)| parse_compare(&String::from_utf8_lossy(&b)))
         .unwrap_or_default();
     Ok(Some((short, notes)))
+}
+
+fn skipped_commit() -> Option<String> {
+    let dir = crate::platform::app_dir()?;
+    std::fs::read_to_string(dir.join(SKIP_FILE)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Called when this copy crashes (panic, or the window can't open). If it is a freshly
+/// installed update (the previous exe is still next to it), put the previous version back,
+/// never install this release again, and start the previous version. Returns true if it did.
+pub fn rollback_if_fresh_update(reason: &str) -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    rollback_at(&exe, my_commit(), crate::platform::app_dir().as_deref(), reason, true)
+}
+
+fn rollback_at(exe: &Path, commit: Option<&str>, settings_dir: Option<&Path>, reason: &str, relaunch: bool) -> bool {
+    let old = exe.with_file_name(OLD_NAME);
+    let fresh = exe.with_file_name(NAME_FILE).exists() && old.exists();
+    let is_old = exe.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(OLD_NAME));
+    if !fresh || is_old {
+        return false;
+    }
+    log(&format!("update rollback: new version failed ({reason}); restoring the previous version"));
+    if let (Some(c), Some(dir)) = (commit, settings_dir) {
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(dir.join(SKIP_FILE), c);
+    }
+    let bad = exe.with_file_name(BAD_NAME);
+    let _ = std::fs::remove_file(&bad);
+    if std::fs::rename(exe, &bad).is_err() {
+        return false;
+    }
+    if std::fs::rename(&old, exe).is_err() {
+        let _ = std::fs::rename(&bad, exe);
+        return false;
+    }
+    let _ = std::fs::remove_file(exe.with_file_name(NAME_FILE));
+    if relaunch {
+        relaunch_later(exe);
+    }
+    true
+}
+
+/// Start `exe` a few seconds from now (after this crashing process is gone and has released
+/// the single-instance port), through cmd so it works whatever version `exe` is.
+fn relaunch_later(exe: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let cmd = PathBuf::from(root).join("System32").join("cmd.exe");
+        let _ = std::process::Command::new(cmd)
+            .raw_arg(format!("/C ping -n 5 127.0.0.1 >NUL & start \"\" \"{}\" --minimized", exe.display()))
+            .creation_flags(0x0800_0000)
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    let _ = exe;
 }
 
 /// Replace the running exe: running → quietmic.old.exe, download → original name.
@@ -656,6 +723,29 @@ mod tests {
         assert_eq!(std::fs::read(&exe).unwrap(), b"new");
         assert!(child.try_wait().unwrap().is_none(), "the old copy keeps running");
         let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_restores_previous_version() {
+        let dir = std::env::temp_dir().join(format!("qm-rb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("quietmic.exe");
+        let settings = dir.join("settings");
+        // Not right after an update: nothing happens.
+        std::fs::write(&exe, b"new").unwrap();
+        assert!(!rollback_at(&exe, Some("abc1234"), Some(&settings), "test", false));
+        // Right after an update (old exe + name marker present): roll back.
+        std::fs::write(dir.join(OLD_NAME), b"old").unwrap();
+        std::fs::write(dir.join(NAME_FILE), "quietmic.exe").unwrap();
+        assert!(rollback_at(&exe, Some("abc1234"), Some(&settings), "test", false));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+        assert_eq!(std::fs::read(dir.join(BAD_NAME)).unwrap(), b"new");
+        assert!(!dir.join(OLD_NAME).exists() && !dir.join(NAME_FILE).exists());
+        assert_eq!(std::fs::read_to_string(settings.join(SKIP_FILE)).unwrap(), "abc1234");
+        // A second crash of the restored version doesn't bounce back.
+        assert!(!rollback_at(&exe, Some("old0000"), Some(&settings), "test", false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
