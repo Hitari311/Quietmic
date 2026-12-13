@@ -19,6 +19,9 @@ struct TrayState {
     icon: TrayIcon,
     toggle: CheckMenuItem,
     mute: CheckMenuItem,
+    menu: Menu,
+    update_item: MenuItem,
+    update_shown: bool,
     shown_on: bool,
     last: Option<(bool, bool)>,
 }
@@ -65,6 +68,19 @@ unsafe extern "system" fn tick(_hwnd: isize, _msg: u32, _id: usize, _time: u32) 
     if let Some((on, muted)) = st {
         sync(on, muted);
     }
+    // An update was downloaded: offer the restart at the top of the tray menu.
+    if crate::updater::update_ready() {
+        STATE.with(|st| {
+            if let Ok(mut g) = st.try_borrow_mut() {
+                if let Some(t) = g.as_mut() {
+                    if !t.update_shown {
+                        t.update_shown = t.menu.insert(&t.update_item, 0).is_ok();
+                        let _ = t.icon.set_tooltip(Some("QuietMic — update ready (restart to install)"));
+                    }
+                }
+            }
+        });
+    }
 }
 
 /// Remove the tray icon (on the main thread) and exit.
@@ -95,13 +111,15 @@ impl Tray {
         let toggle = CheckMenuItem::new("Noise suppression   (Ctrl+Alt+N)", true, shared.enabled.load(Ordering::Relaxed), None);
         let mute = CheckMenuItem::new("Mute mic   (Ctrl+Alt+M)", true, shared.muted.load(Ordering::Relaxed), None);
         let quit = MenuItem::new("Quit QuietMic", true, None);
+        let update_item = MenuItem::new("⬆ Restart to install update", true, None);
+        let update_id = update_item.id().clone();
         menu.append_items(&[&show, &toggle, &mute, &PredefinedMenuItem::separator(), &quit]).ok()?;
 
         let shared_for_tick = shared.clone();
         let on = shared.enabled.load(Ordering::Relaxed);
         let shared_muted0 = shared.muted.load(Ordering::Relaxed);
         let icon = TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
+            .with_menu(Box::new(menu.clone()))
             .with_tooltip("QuietMic — AI noise suppression")
             .with_icon(make_icon(on)?)
             .build()
@@ -134,11 +152,13 @@ impl Tray {
                 sync(shared.enabled.load(Ordering::Relaxed), m);
                 crate::engine::play_mute_cue(m);
                 ctx.request_repaint();
+            } else if e.id == update_id {
+                crate::updater::request_restart();
             } else if e.id == quit_id {
                 quit_now();
             }
         }));
-        STATE.with(|st| *st.borrow_mut() = Some(TrayState { icon, toggle, mute, shown_on: on, last: None }));
+        STATE.with(|st| *st.borrow_mut() = Some(TrayState { icon, toggle, mute, menu, update_item, update_shown: false, shown_on: on, last: None }));
         TICK_SHARED.with(|t| *t.borrow_mut() = Some(shared_for_tick));
         // A main-thread timer (fires from the window message loop even while the window is
         // hidden and egui isn't drawing): keeps the tray in sync and handles quit requests

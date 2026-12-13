@@ -77,8 +77,19 @@ struct Inner {
 pub struct Updater {
     inner: Arc<Mutex<Inner>>,
     wake: Sender<()>,
-    /// Set by the UI: restart now (into the downloaded update).
-    restart: Arc<AtomicBool>,
+}
+
+/// An update is installed and waiting for a restart (read by the tray menu).
+static READY: AtomicBool = AtomicBool::new(false);
+/// "Restart now" was clicked (window or tray).
+static RESTART: AtomicBool = AtomicBool::new(false);
+
+pub fn update_ready() -> bool {
+    READY.load(Ordering::Relaxed)
+}
+
+pub fn request_restart() {
+    RESTART.store(true, Ordering::Relaxed);
 }
 
 /// Full commit id this exe was built from (CI builds only).
@@ -97,8 +108,7 @@ impl Updater {
         };
         let inner = Arc::new(Mutex::new(Inner { status, token, enabled, last_check: None, notes: Vec::new() }));
         let (wake, rx) = channel::<()>();
-        let restart = Arc::new(AtomicBool::new(false));
-        let (i2, r2) = (inner.clone(), restart.clone());
+        let i2 = inner.clone();
         std::thread::Builder::new()
             .name("quietmic-updater".into())
             .spawn(move || {
@@ -128,7 +138,7 @@ impl Updater {
                         };
                         (g.enabled, g.token.clone(), matches!(g.status, Status::Ready(_)), due)
                     };
-                    if r2.swap(false, Ordering::Relaxed) && ready {
+                    if RESTART.swap(false, Ordering::Relaxed) && ready {
                         restart_into_update(crate_window_visible());
                     }
                     if ready {
@@ -158,6 +168,7 @@ impl Updater {
                         Ok(Some((v, notes))) => {
                             log(&format!("update {v} installed; runs after a restart"));
                             g.notes = notes;
+                            READY.store(true, Ordering::Relaxed);
                             Status::Ready(v)
                         }
                         Ok(None) => Status::UpToDate,
@@ -170,7 +181,7 @@ impl Updater {
                 }
             })
             .ok();
-        Self { inner, wake, restart }
+        Self { inner, wake }
     }
 
     pub fn status(&self) -> Status {
@@ -186,7 +197,7 @@ impl Updater {
     }
 
     pub fn restart_now(&self) {
-        self.restart.store(true, Ordering::Relaxed);
+        request_restart();
     }
 
     pub fn configure(&self, enabled: bool, token: &str) {
