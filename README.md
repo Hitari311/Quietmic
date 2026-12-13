@@ -75,7 +75,21 @@ starting and every 6 hours; a new version downloads in the background and instal
 starts. The download is checked against the published SHA-256 before anything is replaced, and
 the previous version is kept as `quietmic.old.exe` until the new one is running.
 
+When an update is waiting, the tray menu also shows **⬆ Restart to install update**, and the
+Updates section lists what's new since your version.
+
+Safety nets: CI only publishes an exe that passed all tests and started its engine
+(`quietmic.exe --self-test`). If a freshly installed version crashes when it starts, QuietMic
+puts the previous version back by itself, restarts it, and never installs that release again
+(it waits for a newer one).
+
 Keep `quietmic.exe` in a folder you can write to (e.g. Documents), not Program Files.
+
+**New releases need GitHub Actions minutes.** Builds run on GitHub's Windows machines. For a
+private repository the free plan includes a limited number of minutes per month (Windows
+minutes count double); when they run out, pushes stop building and no new release appears
+until the minutes reset, the spending limit is raised, or the repository is made public
+(public repositories build for free).
 
 **Private repository:** GitHub only shows releases of a private repository to signed-in users,
 so the updater needs a token: GitHub → Settings → Developer settings → Personal access tokens →
