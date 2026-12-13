@@ -30,7 +30,7 @@
 - All device sample formats supported; settings saved atomically and migrated across versions.
 
 **Quality**
-- 37 automated tests on Windows (incl. real-time pipeline simulations) plus 3 evaluation checks on
+- 38 automated tests on Windows (incl. real-time pipeline simulations and a one-minute endurance run) plus 3 evaluation checks on
   real speech and real keyboard recordings (see README).
 
 ## 0.1.0
