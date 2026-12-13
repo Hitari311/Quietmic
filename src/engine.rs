@@ -16,7 +16,7 @@ use df::tract::{DfParams, DfTract, RuntimeParams};
 use ndarray::{ArrayView2, ArrayViewMut2};
 use rtrb::{Consumer, Producer, RingBuffer};
 
-use crate::dsp::{ClickGuard, Gate, Limiter, PreDeclick};
+use crate::dsp::{ChannelMixer, ClickGuard, Gate, Limiter, PreDeclick};
 use crate::resample::{DriftControl, Resampler};
 
 const MODEL_SR: u32 = 48_000;
@@ -535,37 +535,35 @@ where
 {
     let ch = (cfg.channels as usize).max(1);
     let err_shared = shared.clone();
-    // Some USB/laptop mics are "stereo" with only one live channel. Follow the louder one,
-    // with hysteresis so we don't flip between channels mid-word.
-    let mut energy = vec![0f32; ch];
-    let mut cur = 0usize;
+    // Multi-channel mics → mono (live channels averaged, dead ones left out; see ChannelMixer).
+    let mut mixer = ChannelMixer::new(ch);
+    let used = mixer.channels();
+    let mut fbuf = [0f32; ChannelMixer::MAX_CH];
     let alive = shared.clone();
     let stream = dev.build_input_stream(
         cfg,
         move |data: &[T], _: &cpal::InputCallbackInfo| {
             if ch > 1 {
-                for e in energy.iter_mut() {
-                    *e *= 0.95;
-                }
-                for frame in data.chunks(ch) {
-                    for (c, &x) in frame.iter().enumerate() {
-                        let v = f32::from_sample(x);
-                        energy[c] += v * v;
+                mixer.begin_block();
+                for frame in data.chunks_exact(ch) {
+                    for (b, &x) in fbuf.iter_mut().zip(frame.iter().take(used)) {
+                        *b = f32::from_sample(x);
                     }
+                    mixer.accumulate(&fbuf[..used]);
                 }
-                let (best, &be) = energy
-                    .iter()
-                    .enumerate()
-                    .fold((0, &0f32), |a, b| if *b.1 > *a.1 { b } else { a });
-                if best != cur && be > energy[cur] * 4.0 + 1e-6 {
-                    cur = best;
-                }
+                mixer.end_block();
             }
-            for frame in data.chunks(ch) {
-                // `get` guards against a (malformed) partial frame at the end of a buffer.
-                let x = frame.get(cur).or_else(|| frame.first()).copied();
-                let Some(x) = x else { continue };
-                if prod.push(f32::from_sample(x)).is_err() {
+            // chunks_exact skips a (malformed) partial frame at the end of a buffer.
+            for frame in data.chunks_exact(ch) {
+                let v = if ch > 1 {
+                    for (b, &x) in fbuf.iter_mut().zip(frame.iter().take(used)) {
+                        *b = f32::from_sample(x);
+                    }
+                    mixer.mix(&fbuf[..used])
+                } else {
+                    f32::from_sample(frame[0])
+                };
+                if prod.push(v).is_err() {
                     break; // DSP thread stalled; drop rather than block the audio thread
                 }
             }

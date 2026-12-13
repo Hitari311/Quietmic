@@ -119,6 +119,94 @@ impl Default for Limiter {
     }
 }
 
+/// Turns a multi-channel mic into mono. Some USB/laptop mics are "stereo" with only one live
+/// channel; real stereo mics (e.g. a QuadCast in stereo mode) have voice on both. Channels
+/// within 12 dB of the loudest are averaged, quieter ones (dead or hiss-only) are left out, and
+/// any change glides over ~10 ms. (It used to hard-switch to the louder channel, which could
+/// click when a voice moved between the two sides of a stereo mic.)
+pub struct ChannelMixer {
+    energy: Vec<f32>,
+    /// Energy of the plain average of the live channels: if it is far below the loudest
+    /// channel, the channels cancel (one is phase-inverted) and only the loudest is used.
+    avg_energy: f32,
+    live: Vec<bool>,
+    target: Vec<f32>,
+    w: Vec<f32>,
+}
+
+impl ChannelMixer {
+    pub const MAX_CH: usize = 16;
+    const GLIDE: f32 = 0.002; // per sample at 48 kHz ≈ 10 ms
+
+    pub fn new(channels: usize) -> Self {
+        let n = channels.clamp(1, Self::MAX_CH);
+        let mut w = vec![0.0; n];
+        w[0] = 1.0;
+        Self { energy: vec![0.0; n], avg_energy: 0.0, live: (0..n).map(|c| c == 0).collect(), target: w.clone(), w }
+    }
+
+    pub fn channels(&self) -> usize {
+        self.w.len()
+    }
+
+    /// Call once per device buffer before `accumulate`.
+    pub fn begin_block(&mut self) {
+        for e in self.energy.iter_mut() {
+            *e *= 0.95;
+        }
+        self.avg_energy *= 0.95;
+    }
+
+    pub fn accumulate(&mut self, frame: &[f32]) {
+        let (mut sum, mut n) = (0.0, 0);
+        for ((e, &v), &l) in self.energy.iter_mut().zip(frame).zip(&self.live) {
+            *e += v * v;
+            if l {
+                sum += v;
+                n += 1;
+            }
+        }
+        if n > 0 {
+            let a = sum / n as f32;
+            self.avg_energy += a * a;
+        }
+    }
+
+    /// Decide which channels are live (with hysteresis) after a buffer's `accumulate` calls.
+    pub fn end_block(&mut self) {
+        let max = self.energy.iter().copied().fold(0f32, f32::max);
+        if max < 1e-9 {
+            return; // silence: keep the current choice
+        }
+        for (l, &e) in self.live.iter_mut().zip(&self.energy) {
+            *l = if *l { e > max * 0.016 } else { e > max * 0.063 }; // drop at -18 dB, join at -12 dB
+        }
+        let live_max = self.energy.iter().zip(&self.live).filter(|(_, &l)| l).map(|(&e, _)| e).fold(0f32, f32::max);
+        let several = self.live.iter().filter(|&&l| l).count() > 1;
+        let cancels = several && self.avg_energy < live_max * 0.25;
+        let loudest = self.energy.iter().enumerate().fold(0, |b, (c, &e)| if e > self.energy[b] { c } else { b });
+        let n = self.live.iter().filter(|&&l| l).count().max(1) as f32;
+        for (c, (t, &l)) in self.target.iter_mut().zip(&self.live).enumerate() {
+            *t = if cancels {
+                if c == loudest { 1.0 } else { 0.0 }
+            } else if l {
+                1.0 / n
+            } else {
+                0.0
+            };
+        }
+    }
+
+    pub fn mix(&mut self, frame: &[f32]) -> f32 {
+        let mut y = 0.0;
+        for ((w, &t), &v) in self.w.iter_mut().zip(&self.target).zip(frame) {
+            *w += (t - *w) * Self::GLIDE;
+            y += *w * v;
+        }
+        y
+    }
+}
+
 /// RBJ biquad high-pass, used to measure the "click band" (clicks are broadband and sharp;
 /// voice energy sits mostly below 3 kHz).
 pub(crate) struct HighPass {
@@ -627,6 +715,77 @@ fn ramp(buf: &mut [f32], g0: f32, g1: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run_mixer(mx: &mut ChannelMixer, frames: &[[f32; 2]]) -> Vec<f32> {
+        let mut out = Vec::new();
+        for block in frames.chunks(480) {
+            mx.begin_block();
+            for f in block {
+                mx.accumulate(f);
+            }
+            mx.end_block();
+            out.extend(block.iter().map(|f| mx.mix(f)));
+        }
+        out
+    }
+
+    fn sine(i: usize, hz: f32, a: f32) -> f32 {
+        a * (2.0 * std::f32::consts::PI * hz * i as f32 / 48_000.0).sin()
+    }
+
+    #[test]
+    fn mixer_follows_the_live_channel_of_a_fake_stereo_mic() {
+        // Only the RIGHT channel carries the voice; the left is dead.
+        let frames: Vec<[f32; 2]> = (0..48_000).map(|i| [0.0, sine(i, 200.0, 0.3)]).collect();
+        let mut mx = ChannelMixer::new(2);
+        let out = run_mixer(&mut mx, &frames);
+        let tail_err = out[24_000..].iter().zip(&frames[24_000..]).map(|(o, f)| (o - f[1]).abs()).fold(0f32, f32::max);
+        assert!(tail_err < 1e-3, "should end up on the live channel, err {tail_err}");
+    }
+
+    #[test]
+    fn mixer_averages_a_real_stereo_mic_and_moves_smoothly() {
+        // Voice on both channels; halfway it moves fully to the right (e.g. turning your head).
+        let frames: Vec<[f32; 2]> = (0..96_000)
+            .map(|i| {
+                let v = sine(i, 180.0, 0.3);
+                if i < 48_000 { [v, 0.9 * v] } else { [0.0005 * v, v] }
+            })
+            .collect();
+        let mut mx = ChannelMixer::new(2);
+        let out = run_mixer(&mut mx, &frames);
+        let mid = &out[30_000..47_000];
+        let pk = mid.iter().fold(0f32, |m, s| m.max(s.abs()));
+        assert!((pk - 0.285).abs() < 0.01, "both live → average, got peak {pk}");
+        // No clicks anywhere: a 180 Hz sine at 0.3 moves at most ~0.007 per sample.
+        let step = out.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0f32, f32::max);
+        assert!(step < 0.02, "channel change clicked: {step}");
+        let tail = &out[80_000..];
+        let pk = tail.iter().fold(0f32, |m, s| m.max(s.abs()));
+        assert!((pk - 0.3).abs() < 0.01, "ends on the live channel, peak {pk}");
+    }
+
+    #[test]
+    fn mixer_never_cancels_a_phase_inverted_channel() {
+        let frames: Vec<[f32; 2]> = (0..48_000).map(|i| [sine(i, 200.0, 0.3), -sine(i, 200.0, 0.3)]).collect();
+        let mut mx = ChannelMixer::new(2);
+        let out = run_mixer(&mut mx, &frames);
+        let pk = out[24_000..].iter().fold(0f32, |m, s| m.max(s.abs()));
+        assert!((pk - 0.3).abs() < 0.01, "voice must survive, peak {pk}");
+        let step = out.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0f32, f32::max);
+        assert!(step < 0.02, "{step}");
+    }
+
+    #[test]
+    fn mixer_mono_and_identical_channels_pass_through() {
+        let frames: Vec<[f32; 2]> = (0..9_600).map(|i| [sine(i, 300.0, 0.2); 2]).collect();
+        let mut mx = ChannelMixer::new(2);
+        let out = run_mixer(&mut mx, &frames);
+        let err = out.iter().zip(&frames).map(|(o, f)| (o - f[0]).abs()).fold(0f32, f32::max);
+        assert!(err < 1e-5, "identical channels must come out unchanged, err {err}");
+        let mut m1 = ChannelMixer::new(1);
+        assert_eq!(m1.mix(&[0.25]), 0.25);
+    }
 
     #[test]
     fn volume_changes_glide_without_clicks() {
