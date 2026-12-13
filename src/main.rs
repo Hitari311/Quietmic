@@ -218,10 +218,14 @@ impl App {
             app.hotkeys = hotkeys::setup(app.shared.clone(), ctx.clone());
             if let Some(lock) = &app._lock {
                 let ctx = ctx.clone();
-                lock.listen(move || {
-                    tray::show_window();
-                    ctx.request_repaint();
-                });
+                lock.listen(
+                    build_id(),
+                    move || {
+                        tray::show_window();
+                        ctx.request_repaint();
+                    },
+                    || std::process::exit(0),
+                );
             }
         }
         #[cfg(not(windows))]
@@ -820,11 +824,14 @@ impl eframe::App for App {
 
 fn main() -> eframe::Result<()> {
     platform::install_panic_log();
-    let Some(lock) = platform::single_instance() else {
-        // Another QuietMic is already running (maybe hidden in the tray): bring it to the front
-        // instead of starting a second copy that would fight over the cable.
-        platform::notify_existing_instance();
-        return Ok(());
+    let lock = match platform::single_instance() {
+        Some(l) => l,
+        // Another QuietMic is running (maybe hidden in the tray). Same build → it shows its
+        // window and we exit. Different build (an update) → it exits and we take over.
+        None => match platform::handover_from_existing_instance(&build_id()) {
+            Some(l) => l,
+            None => return Ok(()),
+        },
     };
     let minimized = std::env::args().any(|a| a == "--minimized");
     platform::log(&format!("QuietMic {} starting{}", build_id(), if minimized { " (minimized)" } else { "" }));

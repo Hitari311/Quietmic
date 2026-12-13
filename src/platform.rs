@@ -48,15 +48,29 @@ pub fn single_instance() -> Option<InstanceLock> {
 }
 
 impl InstanceLock {
-    /// Calls `on_show` whenever another copy of QuietMic is launched (it asks us to show ourselves).
-    pub fn listen(&self, on_show: impl Fn() + Send + 'static) {
+    /// Handles later launches of QuietMic. The newcomer sends its build ID: the same build →
+    /// `on_show` (bring our window up); a different build (an update) → we reply QUIT and call
+    /// `on_quit`, so the new version takes over instead of the old one staying up.
+    pub fn listen(&self, my_build: String, on_show: impl Fn() + Send + 'static, on_quit: impl Fn() + Send + 'static) {
+        use std::io::{BufRead, BufReader, Write};
         if let Ok(l) = self.0.try_clone() {
             std::thread::Builder::new()
                 .name("quietmic-instance".into())
                 .spawn(move || {
                     for conn in l.incoming() {
-                        if conn.is_ok() {
+                        let Ok(mut c) = conn else { continue };
+                        let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let mut line = String::new();
+                        let _ = BufReader::new(&c).read_line(&mut line);
+                        let theirs = line.trim();
+                        if theirs.is_empty() || theirs == my_build {
+                            let _ = c.write_all(b"SHOW\n");
                             on_show();
+                        } else {
+                            log(&format!("newer launch ({theirs}) is taking over from {my_build}"));
+                            let _ = c.write_all(b"QUIT\n");
+                            let _ = c.flush();
+                            on_quit();
                         }
                     }
                 })
@@ -65,10 +79,30 @@ impl InstanceLock {
     }
 }
 
-/// Second launch: ask the running copy to show its window.
-pub fn notify_existing_instance() {
+/// Second launch: tell the running copy our build. Returns the lock if the running copy was a
+/// different build and handed over (we start normally); None means "it shows itself, exit".
+pub fn handover_from_existing_instance(my_build: &str) -> Option<InstanceLock> {
+    use std::io::{BufRead, BufReader, Write};
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], INSTANCE_PORT));
-    let _ = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500));
+    let Ok(mut c) = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(800)) else {
+        return single_instance();
+    };
+    let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+    let _ = c.write_all(format!("{my_build}\n").as_bytes());
+    let mut reply = String::new();
+    let _ = BufReader::new(&c).read_line(&mut reply);
+    if reply.trim() != "QUIT" {
+        return None;
+    }
+    drop(c);
+    // Wait for the old copy to exit and free the port.
+    for _ in 0..50 {
+        if let Some(l) = single_instance() {
+            return Some(l);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    None
 }
 
 #[cfg(windows)]
