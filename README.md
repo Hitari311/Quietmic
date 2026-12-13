@@ -89,7 +89,8 @@ current size. A real-time CI test simulating 43 ms requests runs glitch-free (bu
 reconnects after 3 s; if it stays silent it points you to Windows' microphone privacy setting.
 
 Since this version, QuietMic never cuts or inserts audio to stay in sync with the cable; it
-nudges the playback rate by at most 0.3 % instead (clock drift compensation), and the voice gate
+nudges the playback rate by at most 1 % (normally a few hundredths of a percent) instead (clock
+drift compensation), and the voice gate
 has hysteresis so soft syllables are not chopped.
 
 ## Voice level fix ("my voice sounds far away")
@@ -159,8 +160,9 @@ then `cargo build --release`. The model is embedded in the exe; no Python, PyTor
 
 ## Notes
 
-- Latency ≈ 30–50 ms total (model look-ahead + buffers), comparable to Krisp.
-- CPU: typically 3–10 % of one core on a modern CPU (shown in the app). The processing thread
+- Added delay (shown in the app): model 30 ms + cable buffer (30 ms, more if VB-Cable asks for big
+  chunks) + ~10 ms; keyboard mode adds ~31 ms. Typically 70–110 ms; fine for calls.
+- CPU: about 10 % of one core in CI measurements (shown in the app). The processing thread
   runs at high priority so games don't cause crackles.
 - Mic or cable not at 48 kHz? It's resampled automatically; setting both to 48 kHz in Windows
   Sound settings gives the best quality.
