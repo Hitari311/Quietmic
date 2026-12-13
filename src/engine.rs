@@ -149,6 +149,8 @@ pub struct Shared {
     /// True while the host is waiting to retry a failed start.
     pub retrying: AtomicBool,
     info: Mutex<String>,
+    /// Why the cable buffer is the size it is (for "Copy diagnostics").
+    buffer_why: Mutex<String>,
     error: Mutex<Option<String>>,
     rec_left: AtomicU32,
     rec_total: AtomicU32,
@@ -189,6 +191,7 @@ impl Shared {
             running: AtomicBool::new(false),
             retrying: AtomicBool::new(false),
             info: Mutex::new(String::new()),
+            buffer_why: Mutex::new(String::new()),
             error: Mutex::new(None),
             rec_left: AtomicU32::new(0),
             rec_total: AtomicU32::new(1),
@@ -282,6 +285,9 @@ impl Shared {
     }
     pub fn buffer_ms(&self) -> f32 {
         ld(&self.buffer_ms)
+    }
+    pub fn buffer_why(&self) -> String {
+        self.buffer_why.lock().map(|g| g.clone()).unwrap_or_default()
     }
     /// Audible glitches since start (buffer ran dry or overflowed).
     pub fn glitches(&self) -> u64 {
@@ -1054,6 +1060,9 @@ fn dsp_loop(
                 crate::platform::log(&format!(
                     "cable buffer → {target:.0} ms (cable asks for {cb_ms:.0} ms at a time, mic delivers {in_ms:.0} ms at a time, cable up to {late_ms:.0} ms late; +{extra_ms:.0} ms after glitches)"
                 ));
+            }
+            if let Ok(mut g) = shared.buffer_why.try_lock() {
+                *g = format!("cable calls every {cb_ms:.0} ms (up to {late_ms:.0} ms late), mic delivers {in_ms:.0} ms at a time, +{extra_ms:.0} ms after glitches");
             }
             drift_out.set_target(target, out_rate);
             drift_mon.set_target(target, mon_rate);

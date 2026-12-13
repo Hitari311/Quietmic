@@ -711,12 +711,13 @@ impl eframe::App for App {
                         .clicked()
                     {
                         let text = format!(
-                            "QuietMic {}\nrunning: {}  status: {}\ndevices: {}\nbuffer: {:.0} ms  glitches: {}  CPU: {:.0}% of a core  voice SNR: {:.0} dB\nmic clipped frames: {}\nerror: {}\nlast voice test: {}\nsettings: {}",
+                            "QuietMic {}\nrunning: {}  status: {}\ndevices: {}\nbuffer: {:.0} ms ({})  glitches: {}  CPU: {:.0}% of a core  voice SNR: {:.0} dB\nmic clipped frames: {}\nerror: {}\nlast voice test: {}\nsettings: {}",
                             build_id(),
                             self.running(),
                             self.shared.status(),
                             self.shared.info().replace('\n', " | "),
                             self.shared.buffer_ms(),
+                            self.shared.buffer_why(),
                             self.shared.glitches(),
                             self.shared.load() * 100.0,
                             self.shared.lsnr(),
