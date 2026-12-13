@@ -234,7 +234,9 @@ impl App {
                         tray::show_window();
                         ctx.request_repaint();
                     },
-                    || std::process::exit(0),
+                    || {
+                        tray::request_quit();
+                    },
                 );
             }
         }

@@ -23,7 +23,10 @@ struct TrayState {
     last: Option<(bool, bool)>,
 }
 
+static QUIT_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 thread_local! {
+    static TICK_SHARED: std::cell::RefCell<Option<Arc<Shared>>> = const { std::cell::RefCell::new(None) };
     static STATE: std::cell::RefCell<Option<TrayState>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -54,6 +57,34 @@ pub fn sync(enabled: bool, muted: bool) {
     });
 }
 
+unsafe extern "system" fn tick(_hwnd: isize, _msg: u32, _id: usize, _time: u32) {
+    if QUIT_REQUESTED.load(Ordering::Relaxed) {
+        quit_now();
+    }
+    let st = TICK_SHARED.with(|t| t.try_borrow().ok().and_then(|g| g.as_ref().map(|s| (s.enabled.load(Ordering::Relaxed), s.muted.load(Ordering::Relaxed)))));
+    if let Some((on, muted)) = st {
+        sync(on, muted);
+    }
+}
+
+/// Remove the tray icon (on the main thread) and exit.
+fn quit_now() -> ! {
+    STATE.with(|st| {
+        if let Ok(mut g) = st.try_borrow_mut() {
+            drop(g.take()); // TrayIcon's drop deletes the icon from the taskbar
+        }
+    });
+    std::process::exit(0)
+}
+
+/// Quit from any thread (e.g. a newer copy took over): the main-thread timer removes the tray
+/// icon and exits. Falls back to a plain exit if that doesn't happen within 3 seconds.
+pub fn request_quit() -> ! {
+    QUIT_REQUESTED.store(true, Ordering::Relaxed);
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    std::process::exit(0)
+}
+
 /// Marker that the tray exists (the state itself is in `STATE`).
 pub struct Tray;
 
@@ -66,6 +97,7 @@ impl Tray {
         let quit = MenuItem::new("Quit QuietMic", true, None);
         menu.append_items(&[&show, &toggle, &mute, &PredefinedMenuItem::separator(), &quit]).ok()?;
 
+        let shared_for_tick = shared.clone();
         let on = shared.enabled.load(Ordering::Relaxed);
         let shared_muted0 = shared.muted.load(Ordering::Relaxed);
         let icon = TrayIconBuilder::new()
@@ -103,10 +135,17 @@ impl Tray {
                 crate::engine::play_mute_cue(m);
                 ctx.request_repaint();
             } else if e.id == quit_id {
-                std::process::exit(0);
+                quit_now();
             }
         }));
         STATE.with(|st| *st.borrow_mut() = Some(TrayState { icon, toggle, mute, shown_on: on, last: None }));
+        TICK_SHARED.with(|t| *t.borrow_mut() = Some(shared_for_tick));
+        // A main-thread timer (fires from the window message loop even while the window is
+        // hidden and egui isn't drawing): keeps the tray in sync and handles quit requests
+        // from other threads, so the icon is removed properly instead of lingering as a ghost.
+        unsafe {
+            win::SetTimer(0, 0, 300, Some(tick));
+        }
         sync(on, shared_muted0);
         Some(Self)
     }
@@ -125,6 +164,7 @@ mod win {
         pub fn SetForegroundWindow(hwnd: isize) -> i32;
         pub fn IsWindowVisible(hwnd: isize) -> i32;
         pub fn IsIconic(hwnd: isize) -> i32;
+        pub fn SetTimer(hwnd: isize, id: usize, ms: u32, f: Option<unsafe extern "system" fn(isize, u32, usize, u32)>) -> usize;
     }
 }
 
