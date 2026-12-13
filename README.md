@@ -67,6 +67,22 @@ setup help opens by itself.
 Supported devices: any sample rate (band-limited resampling) and every sample format Windows
 reports (8/16/32/64-bit integer, 32/64-bit float).
 
+## Updates
+
+QuietMic updates itself (Advanced → ⬆ Updates, on by default). It checks GitHub shortly after
+starting and every 6 hours; a new version downloads in the background and installs when you click
+**Restart now**, after 10 minutes without talking (never while muted), or the next time QuietMic
+starts. The download is checked against the published SHA-256 before anything is replaced, and
+the previous version is kept as `quietmic.old.exe` until the new one is running.
+
+Keep `quietmic.exe` in a folder you can write to (e.g. Documents), not Program Files.
+
+**Private repository:** GitHub only shows releases of a private repository to signed-in users,
+so the updater needs a token: GitHub → Settings → Developer settings → Personal access tokens →
+Fine-grained tokens → Generate new token, *Repository access: Only select repositories →
+Quietmic*, *Permissions → Contents: Read-only*. Paste it into Advanced → ⬆ Updates → GitHub
+token. (Or make the repository public and no token is needed.)
+
 ## Troubleshooting: voice sounds robotic / choppy
 
 1. Look at **glitches** in the status line while you talk. If it keeps rising, the audio is

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.0
+
+- **Auto-update.** QuietMic checks the `latest` GitHub release 20 s after starting and every
+  6 hours. A new build downloads in the background, is checked (size, SHA-256, valid Windows
+  program) and swapped in next to the running exe. It installs on "Restart now", by itself after
+  10 minutes without speech (never while muted), or at the next start. Updates downloaded this
+  way don't trigger SmartScreen. While the repository is private, a read-only GitHub token is
+  needed (Advanced → ⬆ Updates).
+- Tray menu checkmarks, tray icon and tooltip now follow the hotkeys even while the window is
+  hidden; the tooltip shows "MIC MUTED".
+- Checked on a female voice too (VoiceBank p257): voice level holds (−0.3 dB at 20 dB SNR); the
+  current model thresholds are as good as any alternative tried.
+
 ## 0.2.0
 
 **Sound**
