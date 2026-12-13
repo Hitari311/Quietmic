@@ -16,7 +16,7 @@
 - Keyboard mode: typing while silent fully muted; look-ahead 30 → 20 ms (10 ms less delay).
 
 **App**
-- Tray icon (close to tray), global hotkeys Ctrl+Shift+M (mute) / Ctrl+Shift+N (suppression).
+- Tray icon (close to tray), global hotkeys Ctrl+Alt+M (mute) / Ctrl+Alt+N (suppression).
 - 🎙 Test your voice: record, compare original vs. cleaned, save WAVs, automatic ✓/⚠ analysis
   (level, flutter, dropouts, clipping).
 - Status line: glitches (total and last minute), adaptive buffer size, CPU, voice SNR.

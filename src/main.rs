@@ -492,7 +492,7 @@ impl eframe::App for App {
                     };
                     if ui
                         .selectable_label(muted, mute_text)
-                        .on_hover_text("Mute your cleaned mic everywhere. Hotkey: Ctrl+Shift+M (works in any app)")
+                        .on_hover_text("Mute your cleaned mic everywhere. Hotkey: Ctrl+Alt+M (works in any app)")
                         .clicked()
                     {
                         self.shared.muted.store(!muted, Ordering::Relaxed);
@@ -594,9 +594,9 @@ impl eframe::App for App {
                 {
                     let hk = self.hotkeys.as_ref().map_or(false, |h| h.registered);
                     if hk {
-                        ui.small("Hotkeys: Ctrl+Shift+M mute · Ctrl+Shift+N noise suppression (work in any app)");
+                        ui.small("Hotkeys: Ctrl+Alt+M mute · Ctrl+Alt+N noise suppression (work in any app)");
                     } else {
-                        ui.small("Hotkeys unavailable (another app is using Ctrl+Shift+M / N). Use the tray menu instead.");
+                        ui.small("Hotkeys unavailable (another app is using Ctrl+Alt+M / N). Use the tray menu instead.");
                     }
                 }
 

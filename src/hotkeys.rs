@@ -1,6 +1,6 @@
 //! Global hotkeys (Windows), work while any app is focused:
-//!   Ctrl+Shift+M  mute / unmute the cleaned mic (everything listening to the cable)
-//!   Ctrl+Shift+N  noise suppression on / off
+//!   Ctrl+Alt+M  mute / unmute the cleaned mic (everything listening to the cable)
+//!   Ctrl+Alt+N  noise suppression on / off
 //! Created on the UI thread (which runs the Win32 event loop); events are handled on a
 //! background thread so they work even while the window is hidden in the tray.
 
@@ -20,7 +20,9 @@ pub struct Hotkeys {
 
 pub fn setup(shared: Arc<Shared>, ctx: egui::Context) -> Option<Hotkeys> {
     let manager = GlobalHotKeyManager::new().ok()?;
-    let mods = Some(Modifiers::CONTROL | Modifiers::SHIFT);
+    // Ctrl+Alt (not Ctrl+Shift): Ctrl+Shift+M is Discord's own "toggle mute" shortcut, and a
+    // global hotkey would steal it from Discord.
+    let mods = Some(Modifiers::CONTROL | Modifiers::ALT);
     let mute = HotKey::new(mods, Code::KeyM);
     let toggle = HotKey::new(mods, Code::KeyN);
     let (mute_id, toggle_id) = (mute.id(), toggle.id());

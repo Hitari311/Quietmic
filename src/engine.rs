@@ -71,7 +71,7 @@ macro_rules! with_sample_type {
 /// State shared between the GUI and the audio threads. Lock-free except `status`.
 pub struct Shared {
     pub enabled: AtomicBool,
-    /// Mic muted: silence is sent to the cable (hotkey Ctrl+Shift+M).
+    /// Mic muted: silence is sent to the cable (hotkey Ctrl+Alt+M).
     pub muted: AtomicBool,
     atten_db: AtomicU32,
     pub gate: AtomicBool,

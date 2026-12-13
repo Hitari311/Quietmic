@@ -29,7 +29,7 @@ Real mic ──► QuietMic (DeepFilterNet3 → voice gate → volume/limiter) �
 
 | Control | What it does |
 |---|---|
-| 🎤 Mute | Sends silence to the cable (Ctrl+Shift+M) |
+| 🎤 Mute | Sends silence to the cable (Ctrl+Alt+M) |
 | Noise suppression ON/OFF | Instant bypass to compare before/after (the model keeps running, so no glitch) |
 | ⌨ Keyboard & mouse mode | On by default. Removes key/mouse clicks *before* the AI hears them and stops clicks from opening your mic. Adds ~31 ms delay |
 | Click removal (dB) | How strongly detected clicks are removed (default 30) |
@@ -42,8 +42,8 @@ Real mic ──► QuietMic (DeepFilterNet3 → voice gate → volume/limiter) �
 | 🎙 Test your voice | Record 6 s, play original vs. cleaned in your headphones, save both as WAVs. The app then checks the recording itself: voice level kept, steady level (no flutter), no dropouts, mic not clipping — each ✓ or ⚠ with a hint |
 | Startup & reset | Auto-turn-on, open with Windows (in the tray), close-to-tray, reset to recommended settings |
 
-**Hotkeys (work in any app):** **Ctrl+Shift+M** mutes/unmutes your cleaned mic everywhere at once
-(Discord, Telegram, OBS…), **Ctrl+Shift+N** toggles noise suppression. Also in the tray menu.
+**Hotkeys (work in any app):** **Ctrl+Alt+M** mutes/unmutes your cleaned mic everywhere at once
+(Discord, Telegram, OBS…), **Ctrl+Alt+N** toggles noise suppression. Also in the tray menu.
 
 **Tray:** closing the window keeps QuietMic running in the system tray (like Krisp), so Discord /
 Telegram keep getting your clean voice. Right-click the tray icon to show the window, toggle noise

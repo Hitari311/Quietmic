@@ -23,8 +23,8 @@ impl Tray {
     pub fn new(ctx: egui::Context, shared: Arc<Shared>) -> Option<Self> {
         let menu = Menu::new();
         let show = MenuItem::new("Show QuietMic", true, None);
-        let toggle = CheckMenuItem::new("Noise suppression   (Ctrl+Shift+N)", true, shared.enabled.load(Ordering::Relaxed), None);
-        let mute = CheckMenuItem::new("Mute mic   (Ctrl+Shift+M)", true, shared.muted.load(Ordering::Relaxed), None);
+        let toggle = CheckMenuItem::new("Noise suppression   (Ctrl+Alt+N)", true, shared.enabled.load(Ordering::Relaxed), None);
+        let mute = CheckMenuItem::new("Mute mic   (Ctrl+Alt+M)", true, shared.muted.load(Ordering::Relaxed), None);
         let quit = MenuItem::new("Quit QuietMic", true, None);
         menu.append_items(&[&show, &toggle, &mute, &PredefinedMenuItem::separator(), &quit]).ok()?;
 
