@@ -156,6 +156,8 @@ struct App {
     _lock: Option<platform::InstanceLock>,
     /// Voice-test playback (dropping it stops playback).
     player: Option<engine::ClipPlayer>,
+    /// (time, glitch count) samples for "glitches in the last minute".
+    glitch_hist: std::collections::VecDeque<(Instant, u64)>,
     /// True on the very first launch (no settings file yet): open the setup help.
     first_run: bool,
     /// Result of analysing the last voice test (None until one is recorded).
@@ -190,6 +192,7 @@ impl App {
             player: None,
             test_result: None,
             first_run,
+            glitch_hist: std::collections::VecDeque::new(),
             clip_seen: 0,
             clip_warn_until: None,
             #[cfg(windows)]
@@ -380,6 +383,20 @@ impl eframe::App for App {
             }
             self.test_result = Some(r);
         }
+
+        // Glitch history (one sample per second, last ~70 s).
+        let g_now = self.shared.glitches();
+        if self.glitch_hist.back().map_or(true, |(t, _)| t.elapsed() >= Duration::from_secs(1)) {
+            self.glitch_hist.push_back((Instant::now(), g_now));
+            while self.glitch_hist.len() > 70 {
+                self.glitch_hist.pop_front();
+            }
+        }
+        let g_minute = self
+            .glitch_hist
+            .iter()
+            .find(|(t, _)| t.elapsed() <= Duration::from_secs(60))
+            .map_or(0, |&(_, c)| g_now.saturating_sub(c));
 
         // Voice-test playback ends by itself at the end of the clip.
         if self.player.as_ref().map_or(false, |p| p.finished()) {
@@ -715,10 +732,11 @@ impl eframe::App for App {
                 let status = self.shared.status();
                 let load = self.shared.load();
                 ui.label(format!(
-                    "Status: {status}   ·   voice SNR {:.0} dB   ·   CPU {:.0}% of a core   ·   glitches {}   ·   buffer {:.0} ms",
+                    "Status: {status}   ·   voice SNR {:.0} dB   ·   CPU {:.0}% of a core   ·   glitches {} ({} in the last minute)   ·   buffer {:.0} ms",
                     self.shared.lsnr().clamp(-15.0, 40.0),
                     load * 100.0,
-                    self.shared.glitches(),
+                    g_now,
+                    g_minute,
                     self.shared.buffer_ms()
                 ))
                 .on_hover_text("Glitches = moments the audio buffer ran dry or overflowed. If this keeps rising while you talk, your voice may sound choppy or robotic: close heavy apps, and set mic and CABLE to 48 kHz in Windows Sound settings.");
