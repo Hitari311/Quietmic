@@ -1299,6 +1299,86 @@ mod tests {
 
     /// Runs the real DSP thread (model included) on 3 s of audio at `rate` while toggling
     /// noise suppression, keyboard mode and mute, and checks the output stream is sane.
+/// Every setting the window or hotkeys can change, changed while "talking": the output must
+    /// never jump (each change glides, fades or crossfades).
+    #[test]
+    #[allow(unexpected_cfgs)]
+    fn every_control_change_is_click_free() {
+        let _turn = heavy();
+        let rate = 48_000usize;
+        let shared = Shared::new();
+        let (mut in_p, in_c) = RingBuffer::<f32>::new(rate);
+        let (out_p, mut out_c) = RingBuffer::<f32>::new(48_000);
+        let running = Arc::new(AtomicBool::new(true));
+        let worker = {
+            let (shared, running) = (shared.clone(), running.clone());
+            std::thread::spawn(move || dsp_loop(in_c, out_p, None, rate as u32, 48_000, 48_000, &running, &shared))
+        };
+        let t0 = Instant::now();
+        while !shared.model_ready.load(Ordering::Relaxed) {
+            assert!(t0.elapsed() < Duration::from_secs(60), "model never loaded");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        type Change = (f32, &'static str, fn(&Shared));
+        let changes: [Change; 14] = [
+            (0.30, "volume up", |s| s.set_volume(2.0)),
+            (0.45, "volume down", |s| s.set_volume(0.5)),
+            (0.60, "volume back", |s| s.set_volume(1.0)),
+            (0.75, "strength", |s| s.set_atten_db(20.0)),
+            (0.90, "click duck", |s| s.set_click_duck_db(10.0)),
+            (1.05, "click sensitivity", |s| s.set_click_sensitivity(1.0)),
+            (1.20, "keyboard mode off", |s| s.keyboard_mode.store(false, Ordering::Relaxed)),
+            (1.40, "voice gate on", |s| s.gate.store(true, Ordering::Relaxed)),
+            (1.60, "gate threshold up", |s| s.set_gate_thresh_db(35.0)),
+            (1.80, "gate threshold down", |s| s.set_gate_thresh_db(0.0)),
+            (2.00, "voice gate off", |s| s.gate.store(false, Ordering::Relaxed)),
+            (2.20, "keyboard mode on", |s| s.keyboard_mode.store(true, Ordering::Relaxed)),
+            (2.45, "suppression off", |s| s.enabled.store(false, Ordering::Relaxed)),
+            (2.65, "suppression on", |s| s.enabled.store(true, Ordering::Relaxed)),
+        ];
+        let total = rate * 3;
+        let mut seed = 7u32;
+        let mut out = Vec::new();
+        let mut fed = 0usize;
+        let mut next = 0;
+        while fed < total {
+            while next < changes.len() && fed as f32 >= changes[next].0 * rate as f32 {
+                (changes[next].2)(&shared);
+                next += 1;
+            }
+            for _ in 0..rate / 100 {
+                let t = fed as f32 / rate as f32;
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = ((seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 0.004;
+                let voice = 0.3 * (2.0 * std::f32::consts::PI * 180.0 * t).sin();
+                while in_p.push(voice + noise).is_err() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                fed += 1;
+            }
+            while in_p.slots() < rate {
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            while let Ok(s) = out_c.pop() {
+                out.push(s);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        while let Ok(s) = out_c.pop() {
+            out.push(s);
+        }
+        running.store(false, Ordering::Relaxed);
+        worker.join().unwrap().unwrap();
+        // A 180 Hz sine at amplitude 0.6 (volume 2) moves at most ~0.014 per sample. With the
+        // offline stand-in model (a pure delay, tools/local-check) that's the bar; the real
+        // model reshapes this synthetic "voice" frame by frame, so CI uses a looser bar that
+        // still catches real clicks (the keyboard-mode switch used to jump by 0.4).
+        let limit = if cfg!(quietmic_offline) { 0.05 } else { 0.2 };
+        let (at, step) = out.windows(2).map(|w| (w[1] - w[0]).abs()).enumerate().fold((0, 0f32), |a, (i, d)| if d > a.1 { (i, d) } else { a });
+        let near = changes.iter().min_by_key(|c| ((c.0 * 48_000.0) as i64 - at as i64).abs()).map_or("", |c| c.1);
+        assert!(step < limit, "jump of {step:.3} at {:.3} s (nearest change: {near})", at as f32 / 48_000.0);
+    }
+
     fn e2e(rate: usize) {
         let _turn = heavy();
         let shared = Shared::new();

@@ -15,7 +15,7 @@ rustc --edition 2021 --crate-type rlib -O serde_json.rs -o "$out/libserde_json.r
 rustc --edition 2021 --crate-type rlib -O sha2.rs -o "$out/libsha2.rlib"
 for c in anyhow ndarray rtrb cpal; do rustc --edition 2021 --crate-type rlib -O $c.rs -o "$out/lib$c.rlib"; done
 rustc --edition 2021 --crate-type rlib -O df.rs -L "$out" --extern anyhow="$out/libanyhow.rlib" --extern ndarray="$out/libndarray.rlib" -o "$out/libdf.rlib"
-rustc --edition 2021 --test -O engine_harness.rs -L "$out" --extern anyhow="$out/libanyhow.rlib" --extern ndarray="$out/libndarray.rlib" \
+rustc --edition 2021 --test -O --cfg quietmic_offline engine_harness.rs -L "$out" --extern anyhow="$out/libanyhow.rlib" --extern ndarray="$out/libndarray.rlib" \
   --extern df="$out/libdf.rlib" --extern rtrb="$out/librtrb.rlib" --extern cpal="$out/libcpal.rlib" -o "$out/engine"
 rustc --edition 2021 --test -O dsp_harness.rs -o "$out/dsp" 
 rustc --edition 2021 --test -O updater_harness.rs -A unused_imports \
