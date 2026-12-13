@@ -92,6 +92,9 @@ pub struct Shared {
     buffer_ms: AtomicU32,
     /// Largest request the cable's audio callback has made (samples).
     out_cb_max: AtomicU32,
+    /// Counts mic callbacks (the host's watchdog notices if the mic silently stops, e.g.
+    /// after sleep/resume or a USB hiccup).
+    pub mic_callbacks: AtomicU64,
     /// 10 ms frames where the raw mic hit full scale (distortion before any processing).
     pub clipped_frames: AtomicU64,
     pub model_ready: AtomicBool,
@@ -131,6 +134,7 @@ impl Shared {
             drops: AtomicU64::new(0),
             buffer_ms: AtomicU32::new(0),
             out_cb_max: AtomicU32::new(0),
+            mic_callbacks: AtomicU64::new(0),
             clipped_frames: AtomicU64::new(0),
             model_ready: AtomicBool::new(false),
             device_error: AtomicBool::new(false),
@@ -500,6 +504,7 @@ where
     // with hysteresis so we don't flip between channels mid-word.
     let mut energy = vec![0f32; ch];
     let mut cur = 0usize;
+    let alive = shared.clone();
     let stream = dev.build_input_stream(
         cfg,
         move |data: &[T], _: &cpal::InputCallbackInfo| {
@@ -530,6 +535,7 @@ where
                 }
             }
             dsp.unpark(); // wake the DSP thread immediately (no 15 ms Windows sleep granularity)
+            alive.mic_callbacks.fetch_add(1, Ordering::Relaxed);
         },
         move |e| {
             err_shared.set_status(format!("Mic error: {e}"));
@@ -999,6 +1005,9 @@ fn host_loop(rx: std::sync::mpsc::Receiver<HostCmd>, shared: Arc<Shared>) {
     let mut cfg: Option<RunConfig> = None;
     let mut retry_at: Option<Instant> = None;
     let mut tick: u32 = 0;
+    // Mic watchdog: (last seen callback count, when it last changed).
+    let mut mic_seen = (u64::MAX, Instant::now());
+    let mut mic_strikes = 0u32;
     let mut logged_glitches = 0u64;
     // Option instead of `now - 10 min`: that subtraction can panic right after Windows boots.
     let mut last_glitch_log: Option<Instant> = None;
@@ -1062,6 +1071,36 @@ fn host_loop(rx: std::sync::mpsc::Receiver<HostCmd>, shared: Arc<Shared>) {
                 crate::platform::log("Windows default device changed: switching");
                 let c = c.clone();
                 try_start(&c, &mut engine, &mut retry_at);
+            }
+            // Watchdog: the mic silently stopped (no callbacks for 3 s) → reconnect.
+            let mc = shared.mic_callbacks.load(Ordering::Relaxed);
+            let mut dead = dead;
+            if engine.is_some() && shared.model_ready.load(Ordering::Relaxed) {
+                if mc != mic_seen.0 {
+                    if mic_seen.0 != u64::MAX {
+                        mic_strikes = 0; // audio is flowing
+                    }
+                    mic_seen = (mc, Instant::now());
+                } else if mic_seen.1.elapsed() >= Duration::from_secs(3) {
+                    mic_strikes += 1;
+                    if mic_strikes == 1 {
+                        crate::platform::log("mic delivered no audio for 3 s (sleep/resume or USB hiccup?): reconnecting");
+                    }
+                    if mic_strikes >= 3 {
+                        if mic_strikes == 3 {
+                            crate::platform::log("mic still silent after 3 reconnects: Windows may be blocking microphone access");
+                        }
+                        shared.set_status(
+                            "Microphone sends no audio. Check Windows Settings → Privacy & security → Microphone (allow desktop apps), or pick another mic",
+                        );
+                    } else {
+                        shared.set_status("Microphone stopped responding");
+                    }
+                    mic_seen = (u64::MAX, Instant::now());
+                    dead = true;
+                }
+            } else {
+                mic_seen = (u64::MAX, Instant::now());
             }
             if dead {
                 let st = shared.status();
