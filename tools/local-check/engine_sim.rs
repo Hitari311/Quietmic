@@ -475,7 +475,7 @@ fn sim_chaos() {
     host.run(cfg(None, "CABLE Input"));
     let t0 = Instant::now();
     let mut n = 0;
-    while t0.elapsed() < Duration::from_secs(60) {
+    while t0.elapsed() < Duration::from_secs(std::env::var("CHAOS_S").ok().and_then(|v| v.parse().ok()).unwrap_or(60)) {
         let pick = mics[rnd(2) as usize];
         match rnd(10) {
             0 => sim::unplug(pick),
@@ -506,10 +506,10 @@ fn sim_chaos() {
     std::thread::sleep(Duration::from_secs(3));
     let _ = sim::take_mic_gap("Mic A");
     let r = report(&settle("CABLE Input", 3.0), 48_000.0);
+    eprintln!("threads alive: {}", std::fs::read_dir("/proc/self/task").map(|d| d.count()).unwrap_or(0));
     eprintln!("Mic A's longest pause between callbacks while measuring: {:.1} ms", sim::take_mic_gap("Mic A") as f64 / 1000.0);
     eprintln!("after chaos: gaps {} step {:.4} peak {:.3} buffer {:.0} ms", r.gaps, r.max_step, r.peak, shared.buffer_ms());
-    // One learning glitch right after the last device switch is tolerated (seen once in ~10 seeds).
-    assert!(r.gaps <= 1, "{} dropouts after recovering", r.gaps);
+    assert_eq!(r.gaps, 0, "dropouts after recovering");
     assert!(r.max_step < 0.03);
     assert!((r.peak - 0.3).abs() < 0.03);
 }
@@ -540,7 +540,7 @@ fn sim_startup_glitch_probe() {
             host.run(cfg(Some("Mic"), "CABLE Input"));
         }
         let u_before = shared.underruns.load(Ordering::Relaxed);
-        std::thread::sleep(Duration::from_secs(8));
+        std::thread::sleep(Duration::from_secs(std::env::var("DUR").ok().and_then(|v| v.parse().ok()).unwrap_or(8)));
         if std::env::var("CYCLE").is_ok() { eprintln!("underruns after the cycle: {}", shared.underruns.load(Ordering::Relaxed) - u_before); }
         let u = shared.underruns.load(Ordering::Relaxed);
         eprintln!("jitter {jit} ms: underruns in 8 s: {u}, buffer {:.0} ({})", shared.buffer_ms(), shared.buffer_why());
@@ -550,4 +550,31 @@ fn sim_startup_glitch_probe() {
         std::thread::sleep(Duration::from_millis(500));
     }
     eprintln!("total {total}");
+}
+
+/// Regression: the buffer size from the previous session (105 ms for a Bluetooth mic) leaked
+/// into the next one, so after switching to a normal mic the output waited for 79 ms of audio
+/// to (re)start while drift control held ~30 ms — found by the chaos test.
+#[test]
+fn sim_switching_from_bluetooth_to_a_normal_mic_starts_clean() {
+    let _s = sim::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    sim::reset();
+    sim::mic("Headset", 16_000, 1, vec![(200.0, 0.3)]).frames(960).plug();
+    sim::speaker("CABLE Input", 48_000, 2, 480).plug();
+    let shared = Shared::new();
+    let host = AudioHost::spawn(shared.clone());
+    host.run(cfg(None, "CABLE Input"));
+    assert!(wait_until(5.0, || shared.running.load(Ordering::Relaxed)));
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(shared.buffer_ms() > 90.0, "{}", shared.buffer_ms());
+    sim::mic("USB Mic", 48_000, 1, vec![(200.0, 0.3)]).plug();
+    sim::set_default("USB Mic", true);
+    assert!(wait_until(5.0, || shared.buffer_why().is_empty() || shared.buffer_ms() < 40.0), "{}", shared.buffer_ms());
+    std::thread::sleep(Duration::from_secs(2));
+    let u0 = shared.underruns.load(Ordering::Relaxed);
+    let r = report(&settle("CABLE Input", 5.0), 48_000.0);
+    let u = shared.underruns.load(Ordering::Relaxed) - u0;
+    eprintln!("after switching to the USB mic: buffer {:.0} ms, gaps {}, underruns {u}", shared.buffer_ms(), r.gaps);
+    assert!(shared.buffer_ms() < 40.0);
+    assert_eq!((r.gaps, u), (0, 0));
 }

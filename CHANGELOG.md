@@ -35,6 +35,12 @@
 - Drift control steers on a smoothed queue level (as if the cable drained it continuously, not in
   10 ms chunks). Steering on the raw sawtooth made the correction wobble by up to ~0.7 % (a slow,
   faint pitch waver); now < 0.2 % in the model, and in the simulator.
+- Fixed: the buffer size of the previous session leaked into the next one (e.g. after
+  switching from a Bluetooth headset to a USB mic, or on the very first start, where it was 0).
+  The output then waited far too long — or far too little — before (re)starting, which caused
+  dropouts right after a device change. Found by the simulator's chaos test.
+- The log now records the context of each glitch (time since start, buffer target, queue level,
+  cable/mic timing), so a report shows why it happened.
 - While reconnecting after an unplug / stalled mic, the window says "Reconnecting…" instead
   of "Stopped".
 - New test: every setting changed while talking (volume, strength, click settings, keyboard

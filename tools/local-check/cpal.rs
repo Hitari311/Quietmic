@@ -195,6 +195,8 @@ pub mod sim {
             let due = t0 + period * k + late;
             let now = Instant::now();
             if due > now { std::thread::sleep(due - now); }
+            // Like a real driver: once the stream is dropped, no more callbacks.
+            if stop.load(Ordering::Relaxed) { return false; }
             if !f() { return false; }
         }
     }

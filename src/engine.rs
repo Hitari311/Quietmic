@@ -843,6 +843,10 @@ fn dsp_loop(
     let mut extra_ms = 0.0f64;
     let mut seen_underruns = shared.underruns.load(Ordering::Relaxed);
     let mut last_glitch_note: Option<Instant> = None;
+    // Start from the base buffer size: the output callbacks size their pre-buffer from this,
+    // and a value left over from the previous session (e.g. 105 ms for a Bluetooth mic, or 0
+    // before the first one) made them wait far too long — or far too little — to start.
+    st(&shared.buffer_ms, TARGET_QUEUE_MS as f32);
     let loop_start = Instant::now();
     let mut seen_drops = shared.drops.load(Ordering::Relaxed);
     let mut last_drift = Instant::now();
