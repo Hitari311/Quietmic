@@ -31,6 +31,7 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 panic = "abort"
+strip = true # no debug symbols in the shipped exe (smaller download)
 
 # The neural net must be optimized even in debug builds or it won't run in real time.
 [profile.dev.package."*"]
