@@ -1302,7 +1302,8 @@ fn host_loop(rx: std::sync::mpsc::Receiver<HostCmd>, shared: Arc<Shared>) {
                     "engine stopped ({st}); glitches so far {}; reconnecting",
                     shared.glitches()
                 ));
-                engine = None;
+                engine = None; // (its DSP thread says "Stopped" on the way out)
+                shared.set_status("Reconnecting…");
                 shared.set_error(Some(format!("{st} — reconnecting…")));
                 retry_at = Some(Instant::now() + Duration::from_secs(2));
             }

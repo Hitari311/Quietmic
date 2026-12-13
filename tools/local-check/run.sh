@@ -22,5 +22,5 @@ rustc --edition 2021 --test -O updater_harness.rs -A unused_imports \
   --extern serde_json="$out/libserde_json.rlib" --extern sha2="$out/libsha2.rlib" -o "$out/updater"
 "$out/dsp"
 "$out/updater"
-"$out/engine"
+"$out/engine" --test-threads=1
 if [ -n "$LIVE" ]; then QUIETMIC_EVAL_GH_TOKEN="$GH_TOKEN" "$out/updater" --ignored --nocapture eval_updater_live; fi

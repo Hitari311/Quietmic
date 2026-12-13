@@ -1,0 +1,201 @@
+//! Offline end-to-end tests of the audio host with simulated devices (see cpal.rs `sim`):
+//! real threads and real timing, a pure-delay stand-in for the neural net.
+use crate::engine::{AudioHost, RunConfig, Shared};
+use cpal::sim;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+fn cfg(input: Option<&str>, output: &str) -> RunConfig {
+    RunConfig { input: input.map(Into::into), output: Some(output.into()), monitor: None }
+}
+
+fn wait_until(secs: f32, mut f: impl FnMut() -> bool) -> bool {
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs_f32(secs) {
+        if f() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+struct Report { gaps: usize, max_step: f32, peak: f32, crossings_per_s: f32 }
+
+/// Looks at played audio: silent runs > 2 ms (dropouts), biggest sample-to-sample jump, level,
+/// and the tone's frequency (zero crossings / 2).
+fn report(x: &[f32], rate: f32) -> Report {
+    let mut gaps = 0;
+    let mut run = 0;
+    for &v in x {
+        if v.abs() < 1e-4 { run += 1; } else { if run > (rate / 500.0) as usize { gaps += 1; } run = 0; }
+    }
+    if run > (rate / 500.0) as usize { gaps += 1; }
+    let max_step = x.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0f32, f32::max);
+    let peak = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let zc = x.windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count();
+    Report { gaps, max_step, peak, crossings_per_s: zc as f32 / (x.len() as f32 / rate) / 2.0 }
+}
+
+fn settle(name: &str, secs: f32) -> Vec<f32> {
+    let _ = sim::take_output(name);
+    std::thread::sleep(Duration::from_secs_f32(secs));
+    sim::take_output(name)
+}
+
+#[test]
+fn sim_plays_the_mic_into_the_cable_cleanly() {
+    let _s = sim::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    sim::reset();
+    sim::mic("Mic", 48_000, 1, vec![(200.0, 0.3)]).plug();
+    sim::speaker("CABLE Input", 48_000, 2, 480).plug();
+    let shared = Shared::new();
+    let host = AudioHost::spawn(shared.clone());
+    host.run(cfg(Some("Mic"), "CABLE Input"));
+    assert!(wait_until(5.0, || shared.running.load(Ordering::Relaxed) && shared.model_ready.load(Ordering::Relaxed)), "never started: {}", shared.status());
+    std::thread::sleep(Duration::from_millis(800));
+    let r = report(&settle("CABLE Input", 3.0), 48_000.0);
+    eprintln!("clean: gaps {} step {:.4} peak {:.3} f {:.0} Hz, underruns {}, buffer {:.0} ms", r.gaps, r.max_step, r.peak, r.crossings_per_s, shared.underruns.load(Ordering::Relaxed), shared.buffer_ms());
+    assert_eq!(r.gaps, 0, "dropouts");
+    assert!(r.max_step < 0.03, "clicks: {}", r.max_step);
+    assert!((r.peak - 0.3).abs() < 0.03, "level {}", r.peak);
+    assert!((r.crossings_per_s - 200.0).abs() < 3.0, "pitch {}", r.crossings_per_s);
+    assert_eq!(shared.underruns.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn sim_survives_odd_rates_big_callbacks_and_clock_drift() {
+    let _s = sim::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    sim::reset();
+    // 44.1 kHz stereo mic with the voice on the RIGHT only; the cable asks for 1056 frames
+    // (22 ms) at a time and its clock runs 0.5 % fast.
+    sim::mic("USB Mic", 44_100, 2, vec![(0.0, 0.0), (220.0, 0.3)]).format(cpal::SampleFormat::I16).plug();
+    sim::speaker("CABLE Input", 48_000, 2, 1056).drift(0.005).plug();
+    let shared = Shared::new();
+    let host = AudioHost::spawn(shared.clone());
+    host.run(cfg(Some("USB Mic"), "CABLE Input"));
+    assert!(wait_until(5.0, || shared.running.load(Ordering::Relaxed)), "never started: {}", shared.status());
+    std::thread::sleep(Duration::from_secs(3)); // settle buffer + drift control
+    let u0 = shared.underruns.load(Ordering::Relaxed);
+    let r = report(&settle("CABLE Input", 6.0), 48_000.0);
+    let u = shared.underruns.load(Ordering::Relaxed) - u0;
+    eprintln!("drift: gaps {} step {:.4} peak {:.3} f {:.1} Hz, underruns {u} (+{u0} at start), buffer {:.0} ms", r.gaps, r.max_step, r.peak, r.crossings_per_s, shared.buffer_ms());
+    assert_eq!(u, 0, "glitches after settling");
+    assert_eq!(r.gaps, 0);
+    assert!(r.max_step < 0.03, "clicks: {}", r.max_step);
+    assert!((r.crossings_per_s - 220.0).abs() < 3.0, "pitch {}", r.crossings_per_s);
+    drop(host);
+}
+
+#[test]
+fn sim_reconnects_after_the_mic_is_unplugged() {
+    let _s = sim::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    sim::reset();
+    sim::mic("Mic", 48_000, 1, vec![(200.0, 0.3)]).plug();
+    sim::speaker("CABLE Input", 48_000, 2, 480).plug();
+    let shared = Shared::new();
+    let host = AudioHost::spawn(shared.clone());
+    host.run(cfg(Some("Mic"), "CABLE Input"));
+    assert!(wait_until(5.0, || shared.running.load(Ordering::Relaxed)));
+    std::thread::sleep(Duration::from_millis(500));
+    sim::unplug("Mic");
+    assert!(wait_until(3.0, || !shared.running.load(Ordering::Relaxed)), "didn't notice the unplug");
+    eprintln!("unplugged → status: {}", shared.status());
+    assert_ne!(shared.status(), "Stopped", "the window must not say Stopped while reconnecting");
+    std::thread::sleep(Duration::from_secs(2));
+    sim::mic("Mic", 48_000, 1, vec![(200.0, 0.3)]).plug();
+    let t = Instant::now();
+    assert!(wait_until(8.0, || shared.running.load(Ordering::Relaxed)), "never came back: {}", shared.status());
+    eprintln!("replugged → running again after {:.1} s", t.elapsed().as_secs_f32());
+    std::thread::sleep(Duration::from_millis(800));
+    let r = report(&settle("CABLE Input", 2.0), 48_000.0);
+    assert_eq!(r.gaps, 0);
+    assert!((r.peak - 0.3).abs() < 0.03);
+}
+
+#[test]
+fn sim_follows_the_windows_default_mic() {
+    let _s = sim::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    sim::reset();
+    sim::mic("Laptop Mic", 48_000, 1, vec![(200.0, 0.3)]).plug();
+    sim::speaker("CABLE Input", 48_000, 2, 480).plug();
+    let shared = Shared::new();
+    let host = AudioHost::spawn(shared.clone());
+    host.run(cfg(None, "CABLE Input"));
+    assert!(wait_until(5.0, || shared.running.load(Ordering::Relaxed)));
+    std::thread::sleep(Duration::from_millis(500));
+    sim::mic("Headset Mic", 48_000, 1, vec![(330.0, 0.3)]).plug();
+    sim::set_default("Headset Mic", true);
+    let t = Instant::now();
+    let mut x = Vec::new();
+    let switched = wait_until(6.0, || {
+        x.extend(sim::take_output("CABLE Input"));
+        x.len() > 4_800 && (report(&x[x.len() - 4_800..], 48_000.0).crossings_per_s - 330.0).abs() < 10.0
+    });
+    eprintln!("default mic change followed after {:.1} s", t.elapsed().as_secs_f32());
+    assert!(switched, "kept using the old default mic");
+}
+
+#[test]
+fn sim_recovers_from_a_silently_stalled_mic() {
+    let _s = sim::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    sim::reset();
+    sim::mic("Mic", 48_000, 1, vec![(200.0, 0.3)]).plug();
+    sim::speaker("CABLE Input", 48_000, 2, 480).plug();
+    let shared = Shared::new();
+    let host = AudioHost::spawn(shared.clone());
+    host.run(cfg(Some("Mic"), "CABLE Input"));
+    assert!(wait_until(5.0, || shared.running.load(Ordering::Relaxed)));
+    std::thread::sleep(Duration::from_millis(500));
+    sim::stall("Mic", true); // e.g. after sleep/resume: no callbacks, no error
+    let noticed = wait_until(6.0, || shared.status().contains("stopped responding") || shared.error().is_some());
+    eprintln!("stall → {}", shared.status());
+    assert!(noticed, "watchdog didn't notice");
+    sim::stall("Mic", false);
+    let t = Instant::now();
+    let mut x = Vec::new();
+    assert!(wait_until(8.0, || {
+        x.extend(sim::take_output("CABLE Input"));
+        x.len() > 4_800 && report(&x[x.len() - 4_800..], 48_000.0).peak > 0.2
+    }), "audio never came back: {}", shared.status());
+    eprintln!("stall cleared → audio back after {:.1} s", t.elapsed().as_secs_f32());
+}
+
+#[test]
+fn sim_waits_for_the_cable_and_starts_when_it_appears() {
+    let _s = sim::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    sim::reset();
+    sim::mic("Mic", 48_000, 1, vec![(200.0, 0.3)]).plug();
+    let shared = Shared::new();
+    let host = AudioHost::spawn(shared.clone());
+    host.run(cfg(Some("Mic"), "CABLE Input")); // e.g. at Windows login, before the cable driver is up
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!shared.running.load(Ordering::Relaxed));
+    eprintln!("no cable → {}", shared.status());
+    sim::speaker("CABLE Input", 48_000, 2, 480).plug();
+    assert!(wait_until(6.0, || shared.running.load(Ordering::Relaxed)), "didn't start when the cable appeared");
+    host.stop();
+    assert!(wait_until(2.0, || !shared.running.load(Ordering::Relaxed)));
+}
+
+#[test]
+fn sim_handles_a_jittery_bursty_cable() {
+    let _s = sim::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    sim::reset();
+    // The robotic-voice case: the cable's callbacks come up to 25 ms late (then catch up), and
+    // the mic's up to 8 ms late.
+    sim::mic("Mic", 48_000, 1, vec![(200.0, 0.3)]).jitter(8).plug();
+    sim::speaker("CABLE Input", 48_000, 2, 480).jitter(25).plug();
+    let shared = Shared::new();
+    let host = AudioHost::spawn(shared.clone());
+    host.run(cfg(Some("Mic"), "CABLE Input"));
+    assert!(wait_until(5.0, || shared.running.load(Ordering::Relaxed)));
+    std::thread::sleep(Duration::from_secs(4)); // the adaptive buffer learns the jitter
+    let u0 = shared.underruns.load(Ordering::Relaxed);
+    let r = report(&settle("CABLE Input", 8.0), 48_000.0);
+    let u = shared.underruns.load(Ordering::Relaxed) - u0;
+    eprintln!("jitter: gaps {} step {:.4}, underruns {u} after settling (+{u0} while learning), buffer {:.0} ms", r.gaps, r.max_step, shared.buffer_ms());
+    assert_eq!(u, 0, "glitches after the buffer adapted");
+    assert_eq!(r.gaps, 0);
+    assert!(r.max_step < 0.03, "{}", r.max_step);
+}
