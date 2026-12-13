@@ -95,6 +95,9 @@ pub struct Shared {
     /// Counts mic callbacks (the host's watchdog notices if the mic silently stops, e.g.
     /// after sleep/resume or a USB hiccup).
     pub mic_callbacks: AtomicU64,
+    /// Set when the buffer target jumps up: the output pauses once to fill to the new level
+    /// immediately (instead of a slow, glitch-prone fill via drift control).
+    reprime: AtomicBool,
     /// 10 ms frames where the raw mic hit full scale (distortion before any processing).
     pub clipped_frames: AtomicU64,
     pub model_ready: AtomicBool,
@@ -135,6 +138,7 @@ impl Shared {
             buffer_ms: AtomicU32::new(0),
             out_cb_max: AtomicU32::new(0),
             mic_callbacks: AtomicU64::new(0),
+            reprime: AtomicBool::new(false),
             clipped_frames: AtomicU64::new(0),
             model_ready: AtomicBool::new(false),
             device_error: AtomicBool::new(false),
@@ -555,11 +559,14 @@ pub(crate) struct OutputState {
 impl OutputState {
     /// Fills `out` (mono) from the queue. Counts underruns/drops on the main output.
     pub(crate) fn fill(&mut self, cons: &mut Consumer<f32>, out: &mut [f32], rate: usize, main: bool, shared: &Shared) {
-        let queued = cons.slots();
         let needed = out.len();
         if main {
             shared.out_cb_max.fetch_max(needed as u32, Ordering::Relaxed);
+            if shared.reprime.swap(false, Ordering::Relaxed) {
+                self.primed = false;
+            }
         }
+        let queued = cons.slots();
         // Start (or restart after running dry) only once ~3/4 of the target is queued, and at
         // least one full request, so a device that asks for big chunks never starves.
         let target = ld(&shared.buffer_ms).max(10.0) as usize;
@@ -851,6 +858,10 @@ fn dsp_loop(
         }
         let target = TARGET_QUEUE_MS.max(cb_ms * 1.5 + 10.0) + extra_ms;
         if (target - last_target).abs() >= 1.0 {
+            if target > last_target + 10.0 && u == seen_underruns && extra_ms == 0.0 {
+                // Size-driven jump (not a glitch): fill up right away with one short pause.
+                shared.reprime.store(true, Ordering::Relaxed);
+            }
             if target > last_target + 4.0 {
                 crate::platform::log(&format!(
                     "cable buffer → {target:.0} ms (device asks for {cb_ms:.0} ms at a time; +{extra_ms:.0} ms after glitches)"
