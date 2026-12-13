@@ -134,7 +134,12 @@ fn save_settings(s: &Settings) {
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = std::fs::write(p, serde_json::to_string_pretty(s).unwrap_or_default());
+        // Write a temp file and rename it over the old one, so a crash or power cut mid-write
+        // can never leave a half-written settings file (which would reset everything).
+        let tmp = p.with_extension("json.tmp");
+        if std::fs::write(&tmp, serde_json::to_string_pretty(s).unwrap_or_default()).is_ok() {
+            let _ = std::fs::rename(&tmp, &p);
+        }
     }
 }
 
