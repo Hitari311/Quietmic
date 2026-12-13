@@ -504,7 +504,9 @@ fn sim_chaos() {
     eprintln!("chaos: {n} events; running again: {ok}; status {}", shared.status());
     assert!(ok, "didn't recover: {}", shared.status());
     std::thread::sleep(Duration::from_secs(3));
+    let _ = sim::take_mic_gap("Mic A");
     let r = report(&settle("CABLE Input", 3.0), 48_000.0);
+    eprintln!("Mic A's longest pause between callbacks while measuring: {:.1} ms", sim::take_mic_gap("Mic A") as f64 / 1000.0);
     eprintln!("after chaos: gaps {} step {:.4} peak {:.3} buffer {:.0} ms", r.gaps, r.max_step, r.peak, shared.buffer_ms());
     // One learning glitch right after the last device switch is tolerated (seen once in ~10 seeds).
     assert!(r.gaps <= 1, "{} dropouts after recovering", r.gaps);

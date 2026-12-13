@@ -117,6 +117,9 @@ pub mod sim {
     }
 
     static T0: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+    /// Longest pause between two delivered mic callbacks, per device name (µs); reset by take.
+    static MIC_GAP: Mutex<Vec<(String, u128)>> = Mutex::new(Vec::new());
+    pub fn take_mic_gap(name: &str) -> u128 { let mut g = MIC_GAP.lock().unwrap(); let v = g.iter().filter(|(n, _)| n == name).map(|(_, v)| *v).max().unwrap_or(0); g.retain(|(n, _)| n != name); v }
     /// When the named device's stream clock started (its sample 0).
     pub fn t0(name: &str) -> Option<Instant> { T0.lock().unwrap().iter().rev().find(|(n, _)| n == name).map(|(_, t)| *t) }
     struct World { devs: Vec<(String, Dev)>, def_in: Option<String>, def_out: Option<String>, sink: HashMap<String, Vec<f32>>, pending: Vec<(Arc<AtomicBool>, Box<dyn FnOnce(Arc<AtomicBool>) + Send>)> }
@@ -204,6 +207,7 @@ pub mod sim {
             let period = Duration::from_secs_f64(d.frames as f64 / (d.rate as f64 * (1.0 + d.drift)));
             let mut n: u64 = 0;
             let mut buf: Vec<T> = Vec::with_capacity(d.frames * ch);
+            let mut last_call: Option<Instant> = None;
             let unplugged = clocked(&d.name, period, d.jitter, &stop, &d.gen, || {
                 if d.stalled.load(Ordering::Relaxed) { return true; }
                 buf.clear();
@@ -216,6 +220,9 @@ pub mod sim {
                     n += 1;
                 }
                 data(&buf, &InputCallbackInfo);
+                let now = Instant::now();
+                if let Some(l) = last_call { MIC_GAP.lock().unwrap().push((d.name.clone(), (now - l).as_micros())); }
+                last_call = Some(now);
                 true
             });
             if unplugged { err(StreamError); }
