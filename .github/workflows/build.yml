@@ -83,8 +83,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # Checksum for the auto-updater (it refuses a download that doesn't match).
+          (cd target/release && sha256sum quietmic.exe > quietmic.exe.sha256)
           gh release delete latest -y --cleanup-tag || true
-          gh release create latest target/release/quietmic.exe \
+          gh release create latest target/release/quietmic.exe target/release/quietmic.exe.sha256 \
             --prerelease --target "${{ github.sha }}" \
             --title "QuietMic latest build" \
             --notes "Built from ${{ github.sha }}. Download quietmic.exe below. Setup steps are in the README."

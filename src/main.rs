@@ -7,6 +7,7 @@ mod engine;
 mod eval;
 mod platform;
 mod resample;
+mod updater;
 #[cfg(windows)]
 mod hotkeys;
 #[cfg(windows)]
@@ -49,6 +50,10 @@ struct Settings {
     run_at_login: bool,
     /// Closing the window keeps QuietMic running in the tray.
     close_to_tray: bool,
+    /// Download new versions in the background and install them (see updater.rs).
+    auto_update: bool,
+    /// Read-only GitHub token, only needed while the repository is private.
+    github_token: String,
 }
 
 impl Default for Settings {
@@ -70,6 +75,8 @@ impl Default for Settings {
             autostart: true,
             run_at_login: false,
             close_to_tray: true,
+            auto_update: true,
+            github_token: String::new(),
         }
     }
 }
@@ -169,6 +176,7 @@ struct App {
     test_result: Option<Option<analysis::Analysis>>,
     clip_seen: u64,
     clip_warn_until: Option<Instant>,
+    updater: updater::Updater,
     #[cfg(windows)]
     tray: Option<tray::Tray>,
     #[cfg(windows)]
@@ -180,7 +188,9 @@ impl App {
         let first_run = settings_path().map_or(false, |p| !p.exists());
         let s = load_settings();
         let shared = Shared::new();
+        let updater = updater::Updater::spawn(s.auto_update, s.github_token.clone(), shared.clone());
         let mut app = Self {
+            updater,
             want_running: s.autostart && s.output.is_some(),
             s,
             host: engine::AudioHost::spawn(shared.clone()),
@@ -436,6 +446,18 @@ impl eframe::App for App {
                         ui.small(build_id()).on_hover_text("Mention this when reporting a problem");
                     });
                 });
+                if let updater::Status::Ready(v) = self.updater.status() {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(egui::Color32::LIGHT_GREEN, format!("⬆ Update {v} is ready."));
+                        if ui
+                            .button("Restart now")
+                            .on_hover_text("Takes about 2 seconds. Otherwise it installs itself after 10 quiet minutes, or the next time QuietMic starts.")
+                            .clicked()
+                        {
+                            self.updater.restart_now();
+                        }
+                    });
+                }
                 ui.add_space(6.0);
 
                 egui::Grid::new("devices").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
@@ -703,7 +725,13 @@ impl eframe::App for App {
                                 Some(None) => "not enough speech".into(),
                                 None => "none".into(),
                             },
-                            serde_json::to_string(&self.s).unwrap_or_default()
+                            {
+                                let mut redacted = self.s.clone();
+                                if !redacted.github_token.is_empty() {
+                                    redacted.github_token = "(set)".into();
+                                }
+                                format!("{}\nupdates: {}", serde_json::to_string(&redacted).unwrap_or_default(), self.updater.status().text())
+                            }
                         );
                         ui.output_mut(|o| o.copied_text = text);
                         self.note = Some("Diagnostics copied to the clipboard.".into());
@@ -723,18 +751,55 @@ impl eframe::App for App {
                             self.s.output.clone(),
                             self.s.monitor_device.clone(),
                             self.s.run_at_login,
+                            (self.s.auto_update, self.s.github_token.clone()),
                         );
                         self.s = Settings::default();
                         self.s.input = keep.0;
                         self.s.output = keep.1;
                         self.s.monitor_device = keep.2;
                         self.s.run_at_login = keep.3;
+                        (self.s.auto_update, self.s.github_token) = keep.4;
                         changed = true;
                         restart = true;
                     }
                     if ui.checkbox(&mut self.s.run_at_login, "Open QuietMic when Windows starts (in the tray)").changed() {
                         changed = true;
                         login_changed = true;
+                    }
+                });
+
+                let upd = self.updater.status();
+                egui::CollapsingHeader::new("⬆ Updates").default_open(upd == updater::Status::NeedsToken).show(ui, |ui| {
+                    let mut upd_changed = ui
+                        .checkbox(&mut self.s.auto_update, "Update automatically")
+                        .on_hover_text("Checks GitHub every few hours. A new version downloads in the background and installs itself after 10 minutes without talking (never while muted), or when you click Restart now.")
+                        .changed();
+                    ui.label(upd.text());
+                    ui.horizontal(|ui| {
+                        let busy = matches!(upd, updater::Status::Checking | updater::Status::Downloading(_) | updater::Status::Ready(_) | updater::Status::DevBuild);
+                        if ui.add_enabled(!busy, egui::Button::new("Check now")).clicked() {
+                            self.updater.check_now();
+                        }
+                        if matches!(upd, updater::Status::Ready(_)) && ui.button("Restart now").clicked() {
+                            self.updater.restart_now();
+                        }
+                    });
+                    if upd == updater::Status::NeedsToken || !self.s.github_token.is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.label("GitHub token");
+                            upd_changed |= ui
+                                .add(egui::TextEdit::singleline(&mut self.s.github_token).password(true).desired_width(260.0))
+                                .on_hover_text(format!(
+                                    "Only needed while the repository is private.\nGitHub → Settings → Developer settings → Fine-grained tokens → Generate:\nRepository access: only {}  ·  Permissions: Contents → Read-only.\nStored in %APPDATA%\\QuietMic\\settings.json.",
+                                    updater::REPO
+                                ))
+                                .changed();
+                        });
+                    }
+                    if upd_changed {
+                        self.s.github_token = self.s.github_token.trim().to_string();
+                        self.updater.configure(self.s.auto_update, &self.s.github_token);
+                        changed = true;
                     }
                 });
 

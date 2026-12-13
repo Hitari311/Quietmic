@@ -123,6 +123,8 @@ mod win {
         pub fn FindWindowW(class: *const u16, title: *const u16) -> isize;
         pub fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
         pub fn SetForegroundWindow(hwnd: isize) -> i32;
+        pub fn IsWindowVisible(hwnd: isize) -> i32;
+        pub fn IsIconic(hwnd: isize) -> i32;
     }
 }
 
@@ -151,4 +153,10 @@ pub fn hide_window() {
             win::ShowWindow(h, 0); // SW_HIDE
         }
     }
+}
+
+/// True when the window is on screen (not hidden in the tray and not minimized).
+pub fn window_visible() -> bool {
+    let h = main_window();
+    h != 0 && unsafe { win::IsWindowVisible(h) != 0 && win::IsIconic(h) == 0 }
 }
