@@ -312,7 +312,8 @@ fn check_and_install(mine: &str, token: &str, progress: impl Fn(Status)) -> Resu
     let (code, body) = http_get(&api, token, "application/vnd.github+json")?;
     match code {
         200 => {}
-        401 | 404 => return Err(CheckError::NotVisible),
+        401 | 404 if token.is_empty() => return Err(CheckError::NotVisible),
+        401 | 404 => return Err(CheckError::Other("GitHub didn't accept the token (wrong, expired, or it has no access to Quietmic)".into())),
         403 | 429 => return Err(CheckError::Other("GitHub rate limit — will try again later".into())),
         c => return Err(CheckError::Other(format!("GitHub answered HTTP {c}"))),
     }

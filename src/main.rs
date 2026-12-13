@@ -446,6 +446,9 @@ impl eframe::App for App {
                         ui.small(build_id()).on_hover_text("Mention this when reporting a problem");
                     });
                 });
+                if self.updater.status() == updater::Status::NeedsToken {
+                    ui.small("Automatic updates need a GitHub token while the repository is private — see ⬆ Updates below.");
+                }
                 if let updater::Status::Ready(v) = self.updater.status() {
                     ui.horizontal(|ui| {
                         ui.colored_label(egui::Color32::LIGHT_GREEN, format!("⬆ Update {v} is ready."));
