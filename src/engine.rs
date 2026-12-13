@@ -1196,7 +1196,10 @@ pub fn latency_ms(keyboard_mode: bool, buffer_ms: f32) -> f32 {
     } else {
         0.0
     };
-    model + kb + buffer_ms + 10.0
+    // + 10 ms the mic driver holds each chunk, + 10 ms to collect a full model frame, + ~10 ms
+    // in the cable's own output buffer. (Offline simulation measured the data path within 2 ms
+    // of this, with and without keyboard mode.)
+    model + kb + buffer_ms + 30.0
 }
 
 

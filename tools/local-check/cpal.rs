@@ -108,12 +108,17 @@ pub mod sim {
         pub jitter: Duration,
         /// Mic signal per channel: (Hz, amplitude); 0 Hz = silent channel.
         pub tone: Vec<(f32, f32)>,
+        /// Mic only: silent for this many frames, then the tone starts (latency tests).
+        pub silent_frames: u64,
         /// Mic only: stop calling back (without an error) — a silent stall.
         pub stalled: Arc<AtomicBool>,
         /// Bumped on unplug, so its running streams notice.
         pub gen: Arc<AtomicU64>,
     }
 
+    static T0: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+    /// When the named device's stream clock started (its sample 0).
+    pub fn t0(name: &str) -> Option<Instant> { T0.lock().unwrap().iter().rev().find(|(n, _)| n == name).map(|(_, t)| *t) }
     struct World { devs: Vec<(String, Dev)>, def_in: Option<String>, def_out: Option<String>, sink: HashMap<String, Vec<f32>>, pending: Vec<(Arc<AtomicBool>, Box<dyn FnOnce(Arc<AtomicBool>) + Send>)> }
     static WORLD: Mutex<Option<World>> = Mutex::new(None);
     /// Tests using the simulated world must hold this (they share global state).
@@ -127,14 +132,15 @@ pub mod sim {
 
     pub fn reset() { with(|w| { for (_, d) in &w.devs { d.gen.fetch_add(1, Ordering::Relaxed); } *w = World { devs: Vec::new(), def_in: None, def_out: None, sink: HashMap::new(), pending: Vec::new() }; }) }
     pub fn mic(name: &str, rate: u32, channels: u16, tone: Vec<(f32, f32)>) -> Dev {
-        Dev { name: name.into(), input: true, rate, channels, format: SampleFormat::F32, frames: rate as usize / 100, drift: 0.0, jitter: Duration::ZERO, tone, stalled: Arc::new(AtomicBool::new(false)), gen: Arc::new(AtomicU64::new(0)) }
+        Dev { name: name.into(), input: true, rate, channels, format: SampleFormat::F32, frames: rate as usize / 100, drift: 0.0, jitter: Duration::ZERO, silent_frames: 0, tone, stalled: Arc::new(AtomicBool::new(false)), gen: Arc::new(AtomicU64::new(0)) }
     }
     pub fn speaker(name: &str, rate: u32, channels: u16, frames: usize) -> Dev {
-        Dev { name: name.into(), input: false, rate, channels, format: SampleFormat::F32, frames, drift: 0.0, jitter: Duration::ZERO, tone: vec![], stalled: Arc::new(AtomicBool::new(false)), gen: Arc::new(AtomicU64::new(0)) }
+        Dev { name: name.into(), input: false, rate, channels, format: SampleFormat::F32, frames, drift: 0.0, jitter: Duration::ZERO, silent_frames: 0, tone: vec![], stalled: Arc::new(AtomicBool::new(false)), gen: Arc::new(AtomicU64::new(0)) }
     }
     impl Dev {
         pub fn format(mut self, f: SampleFormat) -> Self { self.format = f; self }
         pub fn drift(mut self, d: f64) -> Self { self.drift = d; self }
+        pub fn silent_for(mut self, frames: u64) -> Self { self.silent_frames = frames; self }
         pub fn jitter(mut self, ms: u64) -> Self { self.jitter = Duration::from_millis(ms); self }
         /// Frames per callback (e.g. a Bluetooth mic delivering 60 ms at a time).
         pub fn frames(mut self, n: usize) -> Self { self.frames = n; self }
@@ -171,10 +177,11 @@ pub mod sim {
     }
 
     /// Runs `f` every `period`, on an absolute schedule (no drift), until stopped/unplugged.
-    fn clocked(period: Duration, jitter: Duration, stop: &AtomicBool, gen: &AtomicU64, mut f: impl FnMut() -> bool) -> bool {
+    fn clocked(name: &str, period: Duration, jitter: Duration, stop: &AtomicBool, gen: &AtomicU64, mut f: impl FnMut() -> bool) -> bool {
         let mut seed: u32 = 12345;
         let g0 = gen.load(Ordering::Relaxed);
         let t0 = Instant::now();
+        T0.lock().unwrap().push((name.to_string(), t0));
         let mut k: u32 = 0;
         loop {
             if stop.load(Ordering::Relaxed) { return false; }
@@ -197,14 +204,14 @@ pub mod sim {
             let period = Duration::from_secs_f64(d.frames as f64 / (d.rate as f64 * (1.0 + d.drift)));
             let mut n: u64 = 0;
             let mut buf: Vec<T> = Vec::with_capacity(d.frames * ch);
-            let unplugged = clocked(period, d.jitter, &stop, &d.gen, || {
+            let unplugged = clocked(&d.name, period, d.jitter, &stop, &d.gen, || {
                 if d.stalled.load(Ordering::Relaxed) { return true; }
                 buf.clear();
                 for _ in 0..d.frames {
                     let t = n as f64 / d.rate as f64; // f64: an f32 clock loses precision within minutes
                     for c in 0..ch {
                         let (hz, a) = d.tone.get(c).copied().unwrap_or((0.0, 0.0));
-                        buf.push(T::sim_from_f32(if hz > 0.0 { a * ((2.0 * std::f64::consts::PI * hz as f64 * t).sin() as f32) } else { 0.0 }));
+                        buf.push(T::sim_from_f32(if hz > 0.0 && n >= d.silent_frames { a * ((2.0 * std::f64::consts::PI * hz as f64 * t).sin() as f32) } else { 0.0 }));
                     }
                     n += 1;
                 }
@@ -224,7 +231,7 @@ pub mod sim {
             let period = Duration::from_secs_f64(d.frames as f64 / (d.rate as f64 * (1.0 + d.drift)));
             let mut buf: Vec<T> = vec![T::sim_from_f32(0.0); d.frames * ch];
             let mut mono = Vec::with_capacity(d.frames);
-            let unplugged = clocked(period, d.jitter, &stop, &d.gen, || {
+            let unplugged = clocked(&d.name, period, d.jitter, &stop, &d.gen, || {
                 if d.stalled.load(Ordering::Relaxed) { return true; }
                 data(&mut buf, &OutputCallbackInfo);
                 mono.clear();
