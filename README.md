@@ -58,6 +58,11 @@ errors, reconnects, audio glitches, crashes; "Open log folder" under Startup & r
 when reporting a problem.
 
 Launching QuietMic while it's already running (e.g. hidden in the tray) brings the window back.
+The window remembers its size, position and which sections were open. On the very first launch the
+setup help opens by itself.
+
+Supported devices: any sample rate (band-limited resampling) and every sample format Windows
+reports (8/16/32/64-bit integer, 32/64-bit float).
 
 ## Troubleshooting: voice sounds robotic / choppy
 
