@@ -596,7 +596,7 @@ fn sweep(list: &str) {
         d.min_db_thresh, d.max_db_erb_thresh, d.max_db_df_thresh
     );
     println!("{:<20} {:<26} {:>10} {:>9} {:>12} {:>12} {:>11}", "noise", "thresholds", "voice", "flutter", "dips>6dB", "noise left", "soft voice");
-    let variants: [(&str, Option<(f32, f32, f32)>, Option<f32>); 5] = [
+    let variants: [(&str, Option<(f32, f32, f32)>, Option<f32>); 7] = [
         ("library default", None, None),
         ("df = erb (-10/30/30)", Some((-10.0, 30.0, 30.0)), None),
         ("old APP + post-filter 0.02", Some((-10.0, 30.0, 30.0)), Some(0.02)),
