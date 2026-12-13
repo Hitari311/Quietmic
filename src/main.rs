@@ -649,7 +649,7 @@ impl eframe::App for App {
                         .clicked()
                     {
                         let text = format!(
-                            "QuietMic {}\nrunning: {}  status: {}\ndevices: {}\nbuffer: {:.0} ms  glitches: {}  CPU: {:.0}% of a core  voice SNR: {:.0} dB\nmic clipped frames: {}\nerror: {}\nsettings: {}",
+                            "QuietMic {}\nrunning: {}  status: {}\ndevices: {}\nbuffer: {:.0} ms  glitches: {}  CPU: {:.0}% of a core  voice SNR: {:.0} dB\nmic clipped frames: {}\nerror: {}\nlast voice test: {}\nsettings: {}",
                             build_id(),
                             self.running(),
                             self.shared.status(),
@@ -660,6 +660,14 @@ impl eframe::App for App {
                             self.shared.lsnr(),
                             self.shared.clipped_frames.load(Ordering::Relaxed),
                             self.error.clone().or_else(|| self.shared.error()).unwrap_or_else(|| "none".into()),
+                            match &self.test_result {
+                                Some(Some(a)) => format!(
+                                    "level {:+.1} dB, flutter {:.1} dB, dropouts {}, mic clipping {:.2}%, delay {:.0} ms",
+                                    a.level_db, a.flutter_db, a.dropouts, a.mic_clip_pct, a.delay_ms
+                                ),
+                                Some(None) => "not enough speech".into(),
+                                None => "none".into(),
+                            },
                             serde_json::to_string(&self.s).unwrap_or_default()
                         );
                         ui.output_mut(|o| o.copied_text = text);
