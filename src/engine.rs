@@ -139,6 +139,9 @@ pub struct Shared {
     /// the queue the device has "used up" since — the queue is drained in chunks, and steering
     /// on the raw sawtooth made the drift correction wobble.
     out_last_cb_us: AtomicU64,
+    /// Same for the headphone monitor: (last callback µs, its size in samples).
+    mon_last_cb_us: AtomicU64,
+    mon_cb: AtomicU32,
     /// Counts mic callbacks (the host's watchdog notices if the mic silently stops, e.g.
     /// after sleep/resume or a USB hiccup).
     pub mic_callbacks: AtomicU64,
@@ -192,6 +195,8 @@ impl Shared {
             in_cb_max: AtomicU32::new(0),
             out_gap_max: AtomicU32::new(0),
             out_last_cb_us: AtomicU64::new(0),
+            mon_last_cb_us: AtomicU64::new(0),
+            mon_cb: AtomicU32::new(0),
             mic_callbacks: AtomicU64::new(0),
             reprime: AtomicBool::new(false),
             clipped_frames: AtomicU64::new(0),
@@ -659,6 +664,9 @@ impl OutputState {
             if shared.reprime.swap(false, Ordering::Relaxed) && self.primed {
                 stop_now = true;
             }
+        } else {
+            shared.mon_last_cb_us.store(clock_us(), Ordering::Relaxed);
+            shared.mon_cb.store(needed as u32, Ordering::Relaxed);
         }
         let queued = cons.slots();
         // Start (or restart after running dry) only once ~3/4 of the target is queued, and at
@@ -1105,7 +1113,11 @@ fn dsp_loop(
         if let Some(p) = mon_prod.as_mut() {
             push_all(p, &mon_buf);
             mon_buf.clear();
-            rs_mon.set_scale(drift_mon.update_dt(mon_cap - p.slots(), dt));
+            let mcb = shared.mon_cb.load(Ordering::Relaxed) as f64;
+            let since = clock_us().saturating_sub(shared.mon_last_cb_us.load(Ordering::Relaxed)) as f64 / 1e6;
+            let played = (since * mon_rate as f64).min(mcb * 2.0) as usize;
+            let level = (mon_cap - p.slots() + mcb as usize / 2).saturating_sub(played);
+            rs_mon.set_scale(drift_mon.update_dt(level, dt));
         }
     }
     shared.set_status("Stopped");
