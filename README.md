@@ -111,12 +111,19 @@ token. (Or make the repository public and no token is needed.)
 **Adaptive cable buffer** (the fix for robotic voices on Telegram): VB-Cable can ask for audio
 in big chunks (40 ms+ at a time). A fixed 30 ms buffer ran dry on every request, causing constant
 tiny dropouts. The buffer now sizes itself to the largest request of the last 30 s (×1.5 + 10 ms),
-grows by 15 ms after any glitch, and shrinks back 5 ms per calm minute. The status line shows the
-current size. A real-time CI test simulating 43 ms requests runs glitch-free (buffer settles at
-~74 ms).
+grows by 15 ms after any glitch, and shrinks back 5 ms per calm minute. It also covers, before
+they cause a glitch, a cable whose callbacks arrive late and then catch up (a busy Windows audio
+engine) and mics that deliver big chunks (Bluetooth headsets: 60 ms at a time → ~105 ms). Normal
+setups stay at 30 ms. The status line shows the current size and "Copy diagnostics" says why.
+A real-time CI test simulating 43 ms requests runs glitch-free (buffer settles at ~74 ms), and
+the offline device simulator (`tools/local-check`) covers late/bursty cables, Bluetooth mics,
+clock drift, unplugging, sleep/resume and default-device changes.
+
+If a glitch does happen, it is a 2 ms fade down and back up rather than a hard cut, so it sounds
+like a short dip instead of a crackle.
 
 **Watchdog:** if the mic silently stops delivering audio (sleep/resume, USB hiccup) QuietMic
-reconnects after 3 s; if it stays silent it points you to Windows' microphone privacy setting.
+reconnects after 3 s (an unplugged device is retried after 0.5, 1 and 2 s, then every 3 s); if it stays silent it points you to Windows' microphone privacy setting.
 
 Since this version, QuietMic never cuts or inserts audio to stay in sync with the cable; it
 nudges the playback rate by at most 1 % (normally a few hundredths of a percent) instead (clock
