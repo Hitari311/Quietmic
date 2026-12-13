@@ -748,4 +748,26 @@ mod tests {
         assert!(!rollback_at(&exe, Some("old0000"), Some(&settings), "test", false));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// The rollback relaunch goes through cmd's quoting: check it with a path that has spaces
+    /// and parentheses, like "quietmic (1).exe" in a folder with spaces.
+    #[cfg(windows)]
+    #[test]
+    fn relaunch_later_starts_the_program() {
+        let dir = std::env::temp_dir().join(format!("qm relaunch {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("quietmic (1).cmd");
+        std::fs::write(&script, "@echo %1> \"%~dp0started.txt\"\r\n").unwrap();
+        relaunch_later(&script);
+        let marker = dir.join("started.txt");
+        let t = Instant::now();
+        while !marker.exists() && t.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let got = std::fs::read_to_string(&marker).unwrap_or_default();
+        assert!(got.contains("--minimized"), "relaunch didn't run (got {got:?})");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
