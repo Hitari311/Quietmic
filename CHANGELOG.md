@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.3.1
+
+**Sound — no more clicks on changes**
+- Switching keyboard mode while talking no longer clicks: the switch happens inside a short
+  fade (the mode adds 30 ms of delay, so the audio used to jump in time).
+- Volume changes glide over 10 ms (dragging the slider while talking used to crackle).
+- The cable output fades in/out over 2 ms when it starts, pauses to refill its buffer, or runs
+  dry, and crossfades over an emergency trim after a stall: a glitch is now a short soft dip
+  instead of a crackle.
+- Stereo / multi-channel mics: live channels are averaged and changes glide over ~10 ms instead
+  of hard-switching to the louder channel (which could click on stereo mics such as a QuadCast
+  in stereo mode). Dead or hiss-only channels are still left out, and a phase-inverted second
+  channel can never cancel the voice.
+- New test: every setting changed while talking (volume, strength, click settings, keyboard
+  mode, voice gate, threshold, suppression on/off) must stay click-free.
+
+**Updates**
+- Pasting a corrected GitHub token re-checks for updates at once.
+- "What's new" leaves out test/docs-only changes.
+
+**Builds**
+- CI uses fewer GitHub Actions minutes: docs-only pushes don't build, the audio evaluation runs
+  only when audio code changed, tests compile without link-time optimization, and dependency
+  versions are pinned (Cargo.lock) after the first passing build.
+- `tools/local-check/run.sh`: compiles and tests the audio engine, DSP and updater with plain
+  `rustc` (stand-ins for the audio devices and the neural net), for when CI can't run.
+
 ## 0.3.0
 
 - **Auto-update.** QuietMic checks the `latest` GitHub release 20 s after starting and every
