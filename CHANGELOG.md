@@ -8,8 +8,13 @@
   10 minutes without speech (never while muted), or at the next start. Updates downloaded this
   way don't trigger SmartScreen. While the repository is private, a read-only GitHub token is
   needed (Advanced → ⬆ Updates).
+  When an update is ready, the Updates section lists what's new since your version.
+- Safety net for updates: CI runs `quietmic.exe --self-test` (loads the model, cleans 1 s of
+  audio) on the exact exe before publishing it; the previous exe is kept for 2 minutes after
+  an update; renames retry if an antivirus briefly locks the new file.
 - Tray menu checkmarks, tray icon and tooltip now follow the hotkeys even while the window is
-  hidden; the tooltip shows "MIC MUTED".
+  hidden; the tooltip shows "MIC MUTED". Quitting (or being replaced by an update) removes the
+  tray icon properly instead of leaving a ghost icon.
 - Checked on a female voice too (VoiceBank p257): voice level holds (−0.3 dB at 20 dB SNR); the
   current model thresholds are as good as any alternative tried.
 
