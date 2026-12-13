@@ -1401,6 +1401,62 @@ mod tests {
         assert_eq!(shared.status(), "Stopped");
     }
 
+    /// One minute through the real pipeline (44.1 kHz mic → sinc resampler → model → keyboard
+    /// mode → 48 kHz): nothing may drift or accumulate over a long call.
+    #[test]
+    fn one_minute_stays_stable() {
+        let _turn = heavy();
+        let shared = Shared::new();
+        let (mut in_p, in_c) = RingBuffer::<f32>::new(44_100);
+        let (out_p, mut out_c) = RingBuffer::<f32>::new(48_000);
+        let running = Arc::new(AtomicBool::new(true));
+        let worker = {
+            let (shared, running) = (shared.clone(), running.clone());
+            std::thread::spawn(move || dsp_loop(in_c, out_p, None, 44_100, 48_000, 48_000, &running, &shared))
+        };
+        while !shared.model_ready.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let secs = 60usize;
+        let mut out_n = 0usize;
+        let mut bad = 0usize;
+        let mut seed = 7u32;
+        for chunk in 0..secs * 100 {
+            for i in 0..441 {
+                let t = (chunk * 441 + i) as f32 / 44_100.0;
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = ((seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 0.02;
+                let v = 0.3 * (2.0 * std::f32::consts::PI * 180.0 * t).sin() * (0.5 + 0.5 * (3.0 * t).sin()) + noise;
+                while in_p.push(v).is_err() {
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+            }
+            worker.thread().unpark();
+            while in_p.slots() < 44_100 {
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            while let Ok(s) = out_c.pop() {
+                out_n += 1;
+                if !s.is_finite() || s.abs() > 1.0 {
+                    bad += 1;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        while out_c.pop().is_ok() {
+            out_n += 1;
+        }
+        running.store(false, Ordering::Relaxed);
+        worker.thread().unpark();
+        worker.join().unwrap().unwrap();
+        let ratio = out_n as f64 / (48_000.0 * secs as f64);
+        println!("one minute: {out_n} samples out (ratio {ratio:.5}), bad {bad}, CPU {:.0}%", shared.load() * 100.0);
+        assert_eq!(bad, 0);
+        // drift control may stretch by up to 1 % when the consumer never builds a queue (here it
+        // drains instantly), so allow that, but nothing beyond.
+        assert!((0.995..=1.011).contains(&ratio), "output/input ratio {ratio}");
+    }
+
     /// Real-time simulation of the "robotic voice on Telegram" case: a virtual cable that asks for
     /// audio in big 2048-sample (43 ms) chunks. With a fixed 30 ms buffer that starves on every
     /// request; the adaptive buffer must settle and then stay glitch-free.
