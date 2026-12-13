@@ -413,6 +413,10 @@ impl Engine {
         shared.out_cb_max.store(0, Ordering::Relaxed);
         shared.in_cb_max.store(0, Ordering::Relaxed);
         shared.out_gap_max.store(0, Ordering::Relaxed);
+        shared.reprime.store(false, Ordering::Relaxed);
+        if let Ok(mut g) = shared.buffer_why.lock() {
+            g.clear();
+        }
 
         let in_dev = find_device(true, input).context("opening microphone")?;
         let out = open_out(output).context("opening output device")?;
