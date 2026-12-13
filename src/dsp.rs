@@ -45,6 +45,10 @@ impl Gate {
 pub struct Limiter {
     gain: f32,
     req: Vec<f32>,
+    /// Volume used at the end of the last frame: changes glide across one frame instead of
+    /// stepping (dragging the volume slider while talking used to crackle).
+    vol: f32,
+    vols: Vec<f32>,
 }
 
 pub const CEILING: f32 = 0.89; // about -1 dBFS
@@ -53,10 +57,21 @@ const RELEASE: f32 = 1.0 / (0.3 * 48_000.0);
 
 impl Limiter {
     pub fn new() -> Self {
-        Self { gain: 1.0, req: Vec::new() }
+        Self { gain: 1.0, req: Vec::new(), vol: f32::NAN, vols: Vec::new() }
     }
 
     pub fn process(&mut self, buf: &mut [f32], volume: f32) {
+        let v0 = if self.vol.is_finite() { self.vol } else { volume };
+        self.vol = volume;
+        if (v0 - volume).abs() > 1e-6 {
+            let n = buf.len() as f32;
+            self.vols.clear();
+            self.vols.extend((1..=buf.len()).map(|i| v0 + (volume - v0) * (i as f32 / n)));
+            let vols = std::mem::take(&mut self.vols);
+            self.process_with(buf, |i| vols[i]);
+            self.vols = vols;
+            return;
+        }
         // Fast path: nothing near the ceiling and gain fully recovered.
         let pk = buf.iter().fold(0f32, |m, s| m.max(s.abs())) * volume;
         if pk <= CEILING && self.gain >= 1.0 {
@@ -67,11 +82,16 @@ impl Limiter {
             }
             return;
         }
+        self.process_with(buf, |_| volume);
+    }
+
+    /// Limiter with a per-sample volume.
+    fn process_with(&mut self, buf: &mut [f32], volume: impl Fn(usize) -> f32) {
         // Required gain per sample, then a backward pass so the gain starts falling ahead of
         // each peak instead of jumping at it.
         self.req.clear();
-        self.req.extend(buf.iter().map(|&x| {
-            let a = x.abs() * volume;
+        self.req.extend(buf.iter().enumerate().map(|(i, &x)| {
+            let a = x.abs() * volume(i);
             if a > CEILING { CEILING / a } else { 1.0 }
         }));
         for i in (0..self.req.len().saturating_sub(1)).rev() {
@@ -81,13 +101,13 @@ impl Limiter {
             }
         }
         let mut g = self.gain;
-        for (s, &r) in buf.iter_mut().zip(self.req.iter()) {
+        for (i, (s, &r)) in buf.iter_mut().zip(self.req.iter()).enumerate() {
             if r < g {
                 g = r; // already ramped by the backward pass (or a peak right at the frame start)
             } else {
                 g = (g + RELEASE).min(r).min(1.0);
             }
-            *s = (*s * volume * g).clamp(-1.0, 1.0);
+            *s = (*s * volume(i) * g).clamp(-1.0, 1.0);
         }
         self.gain = g;
     }
@@ -607,6 +627,32 @@ fn ramp(buf: &mut [f32], g0: f32, g1: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_changes_glide_without_clicks() {
+        let mut lim = Limiter::new();
+        let mut out = Vec::new();
+        let mut t = 0usize;
+        // 220 Hz at -10 dBFS; volume jumps 1 → 2.5 → 0.5 between frames (slider drags).
+        for vol in [1.0f32, 1.0, 2.5, 2.5, 0.5, 0.5, 1.0] {
+            let mut f: Vec<f32> = (0..480)
+                .map(|_| {
+                    t += 1;
+                    0.3 * (2.0 * std::f32::consts::PI * 220.0 * t as f32 / 48_000.0).sin()
+                })
+                .collect();
+            lim.process(&mut f, vol);
+            out.extend(f);
+        }
+        // A 220 Hz sine at amplitude A moves at most 2*pi*220/48000*A per sample (~0.029*A).
+        let max_step = out.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0f32, f32::max);
+        assert!(max_step < 0.03 * 0.89 + 0.01, "volume step clicked: {max_step}");
+        assert!(out.iter().all(|s| s.abs() <= CEILING + 1e-4));
+        // Steady state reaches the requested volume.
+        let tail = &out[out.len() - 480..];
+        let pk = tail.iter().fold(0f32, |m, s| m.max(s.abs()));
+        assert!((pk - 0.3).abs() < 0.02, "{pk}");
+    }
 
     #[test]
     fn gate_passes_when_off() {
