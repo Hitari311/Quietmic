@@ -249,3 +249,79 @@ fn sim_odd_formats_and_rates() {
         assert!(r.peak > 0.25 && r.peak < 0.33, "level {}", r.peak);
     }
 }
+
+#[test]
+fn sim_headphone_monitor_unplug_keeps_the_cable_going() {
+    let _s = sim::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    sim::reset();
+    sim::mic("Mic", 48_000, 1, vec![(200.0, 0.3)]).plug();
+    sim::speaker("Headphones", 48_000, 2, 480).plug(); // first output = Windows default
+    sim::speaker("CABLE Input", 48_000, 2, 480).plug();
+    let shared = Shared::new();
+    let host = AudioHost::spawn(shared.clone());
+    host.run(RunConfig { input: Some("Mic".into()), output: Some("CABLE Input".into()), monitor: Some(String::new()) });
+    assert!(wait_until(5.0, || shared.running.load(Ordering::Relaxed)));
+    std::thread::sleep(Duration::from_millis(800));
+    let mon = report(&settle("Headphones", 1.0), 48_000.0);
+    assert!(mon.peak > 0.25, "monitor silent ({})", mon.peak);
+    sim::speaker("Speakers", 48_000, 2, 480).plug();
+    sim::unplug("Headphones"); // Windows falls back to the speakers
+    sim::set_default("Speakers", false);
+    let mut x = Vec::new();
+    let back = wait_until(8.0, || {
+        x.extend(sim::take_output("Speakers"));
+        x.len() > 4_800 && report(&x[x.len() - 4_800..], 48_000.0).peak > 0.25
+    });
+    eprintln!("monitor followed to the speakers: {back}; status {}", shared.status());
+    assert!(back, "monitor didn't move to the new default speakers");
+    std::thread::sleep(Duration::from_millis(500));
+    let r = report(&settle("CABLE Input", 2.0), 48_000.0);
+    assert_eq!(r.gaps, 0, "the cable must keep playing");
+}
+
+#[test]
+fn sim_cable_driver_restart_recovers() {
+    let _s = sim::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    sim::reset();
+    sim::mic("Mic", 48_000, 1, vec![(200.0, 0.3)]).plug();
+    sim::speaker("CABLE Input", 48_000, 2, 480).plug();
+    let shared = Shared::new();
+    let host = AudioHost::spawn(shared.clone());
+    host.run(cfg(Some("Mic"), "CABLE Input"));
+    assert!(wait_until(5.0, || shared.running.load(Ordering::Relaxed)));
+    std::thread::sleep(Duration::from_millis(500));
+    sim::unplug("CABLE Input");
+    assert!(wait_until(3.0, || !shared.running.load(Ordering::Relaxed)));
+    std::thread::sleep(Duration::from_millis(1500));
+    sim::speaker("CABLE Input", 48_000, 2, 480).plug();
+    let t = Instant::now();
+    assert!(wait_until(8.0, || shared.running.load(Ordering::Relaxed)), "{}", shared.status());
+    eprintln!("cable back → running after {:.1} s", t.elapsed().as_secs_f32());
+    std::thread::sleep(Duration::from_millis(800));
+    let r = report(&settle("CABLE Input", 2.0), 48_000.0);
+    assert_eq!(r.gaps, 0);
+    assert!((r.peak - 0.3).abs() < 0.03);
+}
+
+#[test]
+fn sim_mashing_start_stop_never_hangs() {
+    let _s = sim::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    sim::reset();
+    sim::mic("Mic", 48_000, 1, vec![(200.0, 0.3)]).plug();
+    sim::speaker("CABLE Input", 48_000, 2, 480).plug();
+    let shared = Shared::new();
+    let host = AudioHost::spawn(shared.clone());
+    for i in 0..30 {
+        host.run(cfg(Some("Mic"), "CABLE Input"));
+        std::thread::sleep(Duration::from_millis(7 * (i % 5)));
+        host.stop();
+    }
+    host.run(cfg(Some("Mic"), "CABLE Input"));
+    assert!(wait_until(5.0, || shared.running.load(Ordering::Relaxed)), "{}", shared.status());
+    std::thread::sleep(Duration::from_millis(800));
+    let r = report(&settle("CABLE Input", 1.5), 48_000.0);
+    assert_eq!(r.gaps, 0);
+    host.stop();
+    assert!(wait_until(3.0, || !shared.running.load(Ordering::Relaxed)));
+    assert_eq!(shared.status(), "Stopped");
+}
