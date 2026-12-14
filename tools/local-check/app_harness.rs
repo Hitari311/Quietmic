@@ -6,6 +6,7 @@
 #[path = "../../src/engine.rs"] pub mod engine;
 #[path = "../../src/updater.rs"] pub mod updater;
 #[path = "../../src/platform.rs"] pub mod platform;
+#[path = "../../src/cablevol.rs"] pub mod cablevol;
 #[cfg(test)]
 #[path = "engine_sim.rs"]
 mod engine_sim;

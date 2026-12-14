@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.2
+
+- **Voice suddenly very quiet for a few minutes, then normal again:** call apps with automatic
+  gain control (Telegram, Discord, browsers using WebRTC) can turn the cable's *recording*
+  volume ("CABLE Output") down in Windows when something is loud, and raise it again only
+  slowly. QuietMic now watches that volume and puts it back to 100 % (and unmutes it) within a
+  second, shows a note in the window when it does, and logs it. Advanced → "Keep the cable's
+  volume at 100%" (on by default).
+
 ## 0.3.1
 
 **Starts minimized**

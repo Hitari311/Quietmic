@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod analysis;
+mod cablevol;
 mod dsp;
 mod engine;
 #[cfg(test)]
@@ -52,6 +53,8 @@ struct Settings {
     close_to_tray: bool,
     /// Start hidden in the tray instead of opening the window (once QuietMic is set up).
     start_minimized: bool,
+    /// Put the cable's recording volume back to 100 % when a call app turns it down.
+    keep_cable_volume: bool,
     /// Download new versions in the background and install them (see updater.rs).
     auto_update: bool,
     /// Read-only GitHub token, only needed while the repository is private.
@@ -78,6 +81,7 @@ impl Default for Settings {
             run_at_login: false,
             close_to_tray: true,
             start_minimized: true,
+            keep_cable_volume: true,
             auto_update: true,
             github_token: String::new(),
         }
@@ -196,6 +200,9 @@ impl App {
         let start_minimized = !show && (start_minimized || (s.start_minimized && !first_run && s.output.is_some()));
         let shared = Shared::new();
         let updater = updater::Updater::spawn(s.auto_update, s.github_token.clone(), shared.clone());
+        cablevol::set_enabled(s.keep_cable_volume);
+        cablevol::set_output(s.output.as_deref());
+        cablevol::spawn();
         let mut app = Self {
             updater,
             want_running: s.autostart && s.output.is_some(),
@@ -256,6 +263,8 @@ impl App {
     }
 
     fn push_settings(&self) {
+        cablevol::set_enabled(self.s.keep_cable_volume);
+        cablevol::set_output(self.s.output.as_deref());
         self.shared.enabled.store(self.s.enabled, Ordering::Relaxed);
         self.shared.set_atten_db(self.s.strength_db);
         self.shared.gate.store(self.s.gate, Ordering::Relaxed);
@@ -588,6 +597,10 @@ impl eframe::App for App {
                         .add(egui::Slider::new(&mut self.s.volume_db, -12.0..=12.0).text("output volume (dB)").step_by(0.5))
                         .on_hover_text("Make your voice louder or quieter. A limiter stops it from ever clipping.")
                         .changed();
+                    changed |= ui
+                        .checkbox(&mut self.s.keep_cable_volume, "Keep the cable's volume at 100%")
+                        .on_hover_text("Call apps with automatic gain control (Telegram, Discord, browsers) sometimes turn the cable's recording volume down — your voice gets very quiet for a few minutes. QuietMic sets it back to 100% right away.")
+                        .changed();
                     if self.s.keyboard_mode {
                         changed |= ui
                             .add(egui::Slider::new(&mut self.s.click_duck_db, 0.0..=40.0).text("click removal (dB)").step_by(1.0))
@@ -722,7 +735,7 @@ impl eframe::App for App {
                         .clicked()
                     {
                         let text = format!(
-                            "QuietMic {}\nrunning: {}  status: {}\ndevices: {}\nbuffer: {:.0} ms ({})  glitches: {}  CPU: {:.0}% of a core  voice SNR: {:.0} dB\nmic clipped frames: {}\nerror: {}\nlast voice test: {}\nsettings: {}",
+                            "QuietMic {}\nrunning: {}  status: {}\ndevices: {}\nbuffer: {:.0} ms ({})  glitches: {}  CPU: {:.0}% of a core  voice SNR: {:.0} dB\nmic clipped frames: {}  cable volume put back: {}x\nerror: {}\nlast voice test: {}\nsettings: {}",
                             build_id(),
                             self.running(),
                             self.shared.status(),
@@ -733,6 +746,7 @@ impl eframe::App for App {
                             self.shared.load() * 100.0,
                             self.shared.lsnr(),
                             self.shared.clipped_frames.load(Ordering::Relaxed),
+                            cablevol::restores(),
                             self.error.clone().or_else(|| self.shared.error()).unwrap_or_else(|| "none".into()),
                             match &self.test_result {
                                 Some(Some(a)) => format!(
@@ -845,6 +859,9 @@ impl eframe::App for App {
                     self.shared.buffer_ms()
                 ))
                 .on_hover_text("Glitches = moments the audio buffer ran dry or overflowed. If this keeps rising while you talk, your voice may sound choppy or robotic: close heavy apps, and set mic and CABLE to 48 kHz in Windows Sound settings.");
+                if let Some(n) = cablevol::recent_note() {
+                    ui.colored_label(egui::Color32::from_rgb(230, 190, 90), format!("🔊 {n}"));
+                }
                 if clip_warn {
                     ui.colored_label(
                         egui::Color32::LIGHT_RED,
