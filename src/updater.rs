@@ -243,9 +243,8 @@ fn restart_into_update(window_visible: bool) {
     // current_exe() may report the renamed old file; the new one has the original name.
     let target = original_exe_path(&exe);
     let mut cmd = std::process::Command::new(&target);
-    if !window_visible {
-        cmd.arg("--minimized");
-    }
+    // Come back the way the user left it (visible, or hidden in the tray).
+    cmd.arg(if window_visible { "--show" } else { "--minimized" });
     match cmd.spawn() {
         Ok(_) => {
             // Give the new copy time to take over; if it can't for some reason, keep running.

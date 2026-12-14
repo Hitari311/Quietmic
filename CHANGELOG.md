@@ -2,6 +2,12 @@
 
 ## 0.3.1
 
+**Starts minimized**
+- QuietMic now opens straight into the tray (Startup & reset → "Start minimized (in the tray)",
+  on by default). The window still opens the first time, until a cable output is chosen.
+  Click the tray icon, or open QuietMic again, to show it. "Restart now" after an update keeps
+  the window the way you left it.
+
 **Sound — no more clicks on changes**
 - Switching keyboard mode while talking no longer clicks: the switch happens inside a short
   fade (the mode adds 30 ms of delay, so the audio used to jump in time).

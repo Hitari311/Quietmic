@@ -50,6 +50,8 @@ struct Settings {
     run_at_login: bool,
     /// Closing the window keeps QuietMic running in the tray.
     close_to_tray: bool,
+    /// Start hidden in the tray instead of opening the window (once QuietMic is set up).
+    start_minimized: bool,
     /// Download new versions in the background and install them (see updater.rs).
     auto_update: bool,
     /// Read-only GitHub token, only needed while the repository is private.
@@ -75,6 +77,7 @@ impl Default for Settings {
             autostart: true,
             run_at_login: false,
             close_to_tray: true,
+            start_minimized: true,
             auto_update: true,
             github_token: String::new(),
         }
@@ -187,6 +190,10 @@ impl App {
     fn new(ctx: &egui::Context, start_minimized: bool, lock: Option<platform::InstanceLock>) -> Self {
         let first_run = settings_path().map_or(false, |p| !p.exists());
         let s = load_settings();
+        // Hidden in the tray when asked to (--minimized, e.g. at Windows login) or by the setting —
+        // but never before QuietMic is set up, and not when explicitly shown (--show).
+        let show = std::env::args().any(|a| a == "--show");
+        let start_minimized = !show && (start_minimized || (s.start_minimized && !first_run && s.output.is_some()));
         let shared = Shared::new();
         let updater = updater::Updater::spawn(s.auto_update, s.github_token.clone(), shared.clone());
         let mut app = Self {
@@ -705,6 +712,10 @@ impl eframe::App for App {
                         .checkbox(&mut self.s.close_to_tray, "Closing the window keeps QuietMic running in the tray")
                         .on_hover_text("Right-click the tray icon to show the window, toggle noise suppression, or quit.")
                         .changed();
+                    changed |= ui
+                        .checkbox(&mut self.s.start_minimized, "Start minimized (in the tray)")
+                        .on_hover_text("QuietMic opens straight into the tray. Click the tray icon (or open QuietMic again) to show the window.")
+                        .changed();
                     if ui
                         .button("📋 Copy diagnostics")
                         .on_hover_text("Copies build, devices, settings, glitches and CPU load — paste it when reporting a problem")
@@ -975,6 +986,7 @@ mod settings_tests {
         assert_eq!(s.gate_thresh_db, 0.0);
         assert_eq!(s.click_sensitivity, 0.0);
         assert!(s.close_to_tray, "fields missing from old files get their defaults");
+        assert!(s.start_minimized);
         assert!(s.auto_update, "updating from 0.2 turns auto-update on");
         assert!(s.github_token.is_empty());
     }
