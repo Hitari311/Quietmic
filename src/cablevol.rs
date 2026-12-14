@@ -103,8 +103,7 @@ mod win {
             let dev = coll.Item(i)?;
             let props = dev.OpenPropertyStore(STGM_READ)?;
             let pv = props.GetValue(&PKEY_Device_FriendlyName)?;
-            // VT_LPWSTR
-            let name = pv.Anonymous.Anonymous.Anonymous.pwszVal.to_string().unwrap_or_default();
+            let name = windows::core::BSTR::try_from(&pv).map(|b| b.to_string()).unwrap_or_default();
             if !name.is_empty() {
                 out.push((name, dev));
             }
